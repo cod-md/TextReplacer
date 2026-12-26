@@ -211,19 +211,42 @@
                     android:checked="true" />
 
                 <Button
-                    android:id="@+id/enableAccessibilityButton"
+                    android:id="@+id/enableAccessibilityRootButton"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
+                    android:text="Enable via Root (KernelSU)" />
+
+                <Button
+                    android:id="@+id/enableAccessibilityButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
                     android:text="Open Accessibility Settings" />
 
             </LinearLayout>
 
-            <Button
-                android:id="@+id/addScreenWordButton"
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Add Screen Word" />
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/addScreenWordButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Add Word" />
+
+                <Button
+                    android:id="@+id/addScreenWordListButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:text="Add Word List" />
+
+            </LinearLayout>
 
             <TextView
                 android:layout_width="match_parent"

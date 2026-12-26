@@ -105,4 +105,38 @@ public final class ScreenWatchStore {
         }
         return false;
     }
+
+    public static boolean enableAccessibilityViaRoot(Context context) {
+        String pkg = context.getPackageName();
+        String serviceComponent = pkg + "/" + ScreenTextMonitorService.class.getName();
+        String cmd =
+                "appops set " + pkg + " ACCESS_RESTRICTED_SETTINGS allow 2>/dev/null || true; "
+                        + "CUR=$(settings get secure enabled_accessibility_services); "
+                        + "SVC='" + serviceComponent + "'; "
+                        + "if [ -z \"$CUR\" ] || [ \"$CUR\" = \"null\" ]; then "
+                        + "settings put secure enabled_accessibility_services \"$SVC\"; "
+                        + "elif ! echo \"$CUR\" | grep -Fq \"$SVC\"; then "
+                        + "settings put secure enabled_accessibility_services \"$CUR:$SVC\"; "
+                        + "fi; "
+                        + "settings put secure accessibility_enabled 1";
+        Process process = null;
+        try {
+            process = new ProcessBuilder("su", "-c", cmd)
+                    .redirectErrorStream(true)
+                    .start();
+            boolean finished = process.waitFor(8, java.util.concurrent.TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroy();
+                return false;
+            }
+            return process.exitValue() == 0;
+        } catch (Throwable t) {
+            t.printStackTrace();
+            return false;
+        } finally {
+            if (process != null) {
+                process.destroy();
+            }
+        }
+    }
 }

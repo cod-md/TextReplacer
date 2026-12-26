@@ -515,9 +515,11 @@ public class MainActivity extends AppCompatActivity {
         screenTabContainer = findViewById(R.id.screenTabContainer);
 
         screenServiceStatusText = findViewById(R.id.screenServiceStatusText);
+        Button enableAccessibilityRootButton = findViewById(R.id.enableAccessibilityRootButton);
         enableAccessibilityButton = findViewById(R.id.enableAccessibilityButton);
         SwitchCompat screenMonitorToggle = findViewById(R.id.screenMonitorToggle);
         Button addScreenWordButton = findViewById(R.id.addScreenWordButton);
+        Button addScreenWordListButton = findViewById(R.id.addScreenWordListButton);
         RecyclerView screenWordsRecyclerView = findViewById(R.id.screenWordsRecyclerView);
 
         tabTypedButton.setOnClickListener(v -> showTab(true));
@@ -543,6 +545,25 @@ public class MainActivity extends AppCompatActivity {
             updateScreenServiceStatus();
         });
 
+        enableAccessibilityRootButton.setOnClickListener(v -> {
+            enableAccessibilityRootButton.setEnabled(false);
+            Toast.makeText(this, "Requesting root (KernelSU/su)...", Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                boolean ok = ScreenWatchStore.enableAccessibilityViaRoot(getApplicationContext());
+                runOnUiThread(() -> {
+                    enableAccessibilityRootButton.setEnabled(true);
+                    updateScreenServiceStatus();
+                    Toast.makeText(
+                            this,
+                            ok
+                                    ? "Accessibility Service enabled via root"
+                                    : "Root enable failed — grant root to Text Replacer in KernelSU/Magisk",
+                            Toast.LENGTH_LONG
+                    ).show();
+                });
+            }).start();
+        });
+
         enableAccessibilityButton.setOnClickListener(v -> {
             try {
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
@@ -556,6 +577,7 @@ public class MainActivity extends AppCompatActivity {
         });
 
         addScreenWordButton.setOnClickListener(v -> showScreenWordDialog(null));
+        addScreenWordListButton.setOnClickListener(v -> showBulkAddScreenWordsDialog());
 
         loadScreenWords();
         updateScreenServiceStatus();
@@ -681,6 +703,80 @@ public class MainActivity extends AppCompatActivity {
 
                     screenRules.add(new ScreenWatchRule(newWord, selectedAction));
                     saveScreenWords();
+                    dialog.dismiss();
+                })
+        );
+
+        dialog.show();
+    }
+
+    private void showBulkAddScreenWordsDialog() {
+        View view = getLayoutInflater().inflate(R.layout.dialog_bulk_add_screen_words, null);
+        EditText wordsInput = view.findViewById(R.id.bulkScreenWordsInput);
+        Spinner actionSpinner = view.findViewById(R.id.bulkScreenActionSpinner);
+
+        ArrayAdapter<String> spinnerAdapter = new ArrayAdapter<>(
+                this,
+                android.R.layout.simple_spinner_item,
+                ScreenWatchAction.getDisplayLabels()
+        );
+        spinnerAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        actionSpinner.setAdapter(spinnerAdapter);
+        actionSpinner.setSelection(ScreenWatchAction.DEFAULT.getPosition());
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Add Screen Word List")
+                .setView(view)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Add All", null)
+                .create();
+
+        dialog.setOnShowListener(d ->
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                    String raw = wordsInput.getText() != null
+                            ? wordsInput.getText().toString()
+                            : "";
+                    String[] parts = raw.split("[,\\r\\n]+");
+                    ArrayList<String> validWords = new ArrayList<>();
+                    for (String part : parts) {
+                        String trimmed = part.trim();
+                        if (!trimmed.isEmpty()) {
+                            boolean seen = false;
+                            for (String existing : validWords) {
+                                if (existing.equalsIgnoreCase(trimmed)) {
+                                    seen = true;
+                                    break;
+                                }
+                            }
+                            if (!seen) {
+                                validWords.add(trimmed);
+                            }
+                        }
+                    }
+
+                    if (validWords.isEmpty()) {
+                        wordsInput.setError("Enter at least one word or phrase");
+                        return;
+                    }
+
+                    ScreenWatchAction selectedAction =
+                            ScreenWatchAction.fromPosition(actionSpinner.getSelectedItemPosition());
+
+                    for (String word : validWords) {
+                        screenRules.removeIf(r -> r.word.equalsIgnoreCase(word));
+                        screenRules.add(new ScreenWatchRule(word, selectedAction));
+                    }
+
+                    ScreenWatchStore.sortRules(screenRules);
+                    boolean saved = ScreenWatchStore.saveRules(this, screenRules);
+                    refreshScreenList();
+                    Toast.makeText(
+                            this,
+                            saved
+                                    ? "Added " + validWords.size() + " word(s)"
+                                    : "Failed to save word list",
+                            Toast.LENGTH_SHORT
+                    ).show();
                     dialog.dismiss();
                 })
         );
