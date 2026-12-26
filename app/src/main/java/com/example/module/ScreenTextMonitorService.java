@@ -1,0 +1,403 @@
+package com.example.module;
+
+import android.accessibilityservice.AccessibilityService;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+import android.widget.Toast;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+
+public class ScreenTextMonitorService extends AccessibilityService
+        implements SharedPreferences.OnSharedPreferenceChangeListener {
+
+    private static final String TAG = "TextReplacerScreen";
+    private static final long SCAN_INTERVAL_MS = 250L;
+    private static final long ACTION_COOLDOWN_MS = 3000L;
+    private static final long ROOT_CMD_TIMEOUT_SECONDS = 5L;
+    private static final int MAX_NODES_PER_WINDOW = 800;
+    private static final Pattern SAFE_PACKAGE_PATTERN = Pattern.compile("^[a-zA-Z0-9._]+$");
+
+    private static volatile boolean serviceRunning = false;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService actionExecutor = Executors.newSingleThreadExecutor();
+    private final Object rulesLock = new Object();
+
+    private SharedPreferences prefs;
+    private volatile boolean monitoringEnabled = true;
+    private List<NormalizedRule> activeRules = new ArrayList<>();
+
+    private long lastScanTimeMs = 0L;
+    private long lastActionTimeMs = 0L;
+    private boolean scanScheduled = false;
+
+    private final Runnable scheduledScanRunnable = () -> {
+        scanScheduled = false;
+        performScreenScan();
+    };
+
+    private static final class NormalizedRule {
+        final String originalWord;
+        final String lowerWord;
+        final ScreenWatchAction action;
+
+        NormalizedRule(String originalWord, ScreenWatchAction action) {
+            this.originalWord = originalWord;
+            this.lowerWord = originalWord.toLowerCase(Locale.ROOT);
+            this.action = action != null ? action : ScreenWatchAction.DEFAULT;
+        }
+    }
+
+    public static boolean isServiceRunning() {
+        return serviceRunning;
+    }
+
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
+        serviceRunning = true;
+        prefs = ScreenWatchStore.getPrefs(this);
+        prefs.registerOnSharedPreferenceChangeListener(this);
+        reloadConfig();
+        Log.i(TAG, "ScreenTextMonitorService connected");
+    }
+
+    @Override
+    public void onSharedPreferenceChanged(SharedPreferences sharedPreferences, String key) {
+        if (ScreenWatchStore.KEY_RULES_JSON.equals(key)
+                || ScreenWatchStore.KEY_ENABLED.equals(key)) {
+            reloadConfig();
+        }
+    }
+
+    private void reloadConfig() {
+        monitoringEnabled = ScreenWatchStore.isEnabled(this);
+        ArrayList<ScreenWatchRule> loaded = ScreenWatchStore.loadRules(this);
+        ArrayList<NormalizedRule> normalized = new ArrayList<>(loaded.size());
+        for (ScreenWatchRule rule : loaded) {
+            if (rule.word != null && !rule.word.trim().isEmpty()) {
+                normalized.add(new NormalizedRule(rule.word.trim(), rule.action));
+            }
+        }
+        synchronized (rulesLock) {
+            activeRules = normalized;
+        }
+        Log.i(TAG, "Loaded " + normalized.size() + " screen watch rules (enabled=" + monitoringEnabled + ")");
+    }
+
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event == null || !monitoringEnabled) {
+            return;
+        }
+        if (getRulesSnapshot().isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastActionTimeMs < ACTION_COOLDOWN_MS) {
+            return;
+        }
+        long elapsed = now - lastScanTimeMs;
+        if (elapsed >= SCAN_INTERVAL_MS && !scanScheduled) {
+            performScreenScan();
+        } else if (!scanScheduled) {
+            scanScheduled = true;
+            long delay = Math.max(0L, SCAN_INTERVAL_MS - elapsed);
+            mainHandler.postDelayed(scheduledScanRunnable, delay);
+        }
+    }
+
+    @Override
+    public void onInterrupt() {
+        mainHandler.removeCallbacks(scheduledScanRunnable);
+        scanScheduled = false;
+    }
+
+    @Override
+    public void onDestroy() {
+        serviceRunning = false;
+        mainHandler.removeCallbacks(scheduledScanRunnable);
+        scanScheduled = false;
+        if (prefs != null) {
+            prefs.unregisterOnSharedPreferenceChangeListener(this);
+        }
+        actionExecutor.shutdownNow();
+        super.onDestroy();
+    }
+
+    private List<NormalizedRule> getRulesSnapshot() {
+        synchronized (rulesLock) {
+            return activeRules;
+        }
+    }
+
+    private void performScreenScan() {
+        if (!monitoringEnabled) {
+            return;
+        }
+        List<NormalizedRule> rules = getRulesSnapshot();
+        if (rules.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastActionTimeMs < ACTION_COOLDOWN_MS) {
+            return;
+        }
+        lastScanTimeMs = now;
+
+        String ownPackage = getPackageName();
+        String activePackage = null;
+        AccessibilityNodeInfo activeRoot = null;
+        try {
+            activeRoot = getRootInActiveWindow();
+            if (activeRoot != null) {
+                CharSequence pkgSeq = activeRoot.getPackageName();
+                activePackage = pkgSeq != null ? pkgSeq.toString() : null;
+                if (ownPackage.equals(activePackage)) {
+                    // Never trigger while viewing or editing inside Text Replacer itself.
+                    return;
+                }
+                NormalizedRule match = scanNodeTree(activeRoot, rules);
+                if (match != null) {
+                    triggerRule(match, activePackage);
+                    return;
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Error scanning active window", t);
+        } finally {
+            recycleQuietly(activeRoot);
+        }
+
+        List<AccessibilityWindowInfo> windows;
+        try {
+            windows = getWindows();
+        } catch (Throwable t) {
+            Log.e(TAG, "Error retrieving windows", t);
+            return;
+        }
+        if (windows == null) {
+            return;
+        }
+
+        for (AccessibilityWindowInfo window : windows) {
+            if (window == null) {
+                continue;
+            }
+            if (window.getType() == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
+                continue;
+            }
+            AccessibilityNodeInfo windowRoot = null;
+            try {
+                windowRoot = window.getRoot();
+                if (windowRoot == null) {
+                    continue;
+                }
+                CharSequence pkgSeq = windowRoot.getPackageName();
+                String windowPkg = pkgSeq != null ? pkgSeq.toString() : null;
+                if (ownPackage.equals(windowPkg)) {
+                    continue;
+                }
+                if (activePackage != null && activePackage.equals(windowPkg)) {
+                    // Active window root was already scanned above.
+                    continue;
+                }
+                NormalizedRule match = scanNodeTree(windowRoot, rules);
+                if (match != null) {
+                    String targetPkg = activePackage != null ? activePackage : windowPkg;
+                    triggerRule(match, targetPkg);
+                    return;
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Error scanning window", t);
+            } finally {
+                recycleQuietly(windowRoot);
+            }
+        }
+    }
+
+    private NormalizedRule scanNodeTree(AccessibilityNodeInfo root, List<NormalizedRule> rules) {
+        ArrayDeque<AccessibilityNodeInfo> queue = new ArrayDeque<>();
+        queue.add(root);
+        int visited = 0;
+
+        try {
+            while (!queue.isEmpty() && visited < MAX_NODES_PER_WINDOW) {
+                AccessibilityNodeInfo node = queue.poll();
+                if (node == null) {
+                    continue;
+                }
+                visited++;
+
+                boolean isRoot = (node == root);
+                try {
+                    if (node.isVisibleToUser()) {
+                        NormalizedRule matched = matchNode(node, rules);
+                        if (matched != null) {
+                            return matched;
+                        }
+                        int childCount = node.getChildCount();
+                        for (int i = 0; i < childCount && (visited + queue.size()) < MAX_NODES_PER_WINDOW; i++) {
+                            AccessibilityNodeInfo child = node.getChild(i);
+                            if (child != null) {
+                                queue.add(child);
+                            }
+                        }
+                    }
+                } finally {
+                    if (!isRoot) {
+                        recycleQuietly(node);
+                    }
+                }
+            }
+        } finally {
+            while (!queue.isEmpty()) {
+                AccessibilityNodeInfo remaining = queue.poll();
+                if (remaining != null && remaining != root) {
+                    recycleQuietly(remaining);
+                }
+            }
+        }
+        return null;
+    }
+
+    private NormalizedRule matchNode(AccessibilityNodeInfo node, List<NormalizedRule> rules) {
+        NormalizedRule matched = matchText(node.getText(), rules);
+        if (matched != null) {
+            return matched;
+        }
+        matched = matchText(node.getContentDescription(), rules);
+        if (matched != null) {
+            return matched;
+        }
+        return matchText(node.getStateDescription(), rules);
+    }
+
+    private NormalizedRule matchText(CharSequence text, List<NormalizedRule> rules) {
+        if (text == null || text.length() == 0) {
+            return null;
+        }
+        String lower = text.toString().toLowerCase(Locale.ROOT);
+        for (NormalizedRule rule : rules) {
+            if (lower.contains(rule.lowerWord)) {
+                return rule;
+            }
+        }
+        return null;
+    }
+
+    private void triggerRule(NormalizedRule rule, String targetPackage) {
+        lastActionTimeMs = System.currentTimeMillis();
+        mainHandler.removeCallbacks(scheduledScanRunnable);
+        scanScheduled = false;
+
+        Log.i(TAG, "Matched screen word [" + rule.originalWord + "] -> action " + rule.action.getId()
+                + " (pkg=" + targetPackage + ")");
+
+        switch (rule.action) {
+            case SHUT_DOWN:
+                performShutdownWithFallback();
+                break;
+            case LOCK_SCREEN:
+                performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
+                break;
+            case GO_HOME:
+                performGlobalAction(GLOBAL_ACTION_HOME);
+                break;
+            case GO_BACK:
+                performGlobalAction(GLOBAL_ACTION_BACK);
+                break;
+            case POWER_MENU:
+                performGlobalAction(GLOBAL_ACTION_POWER_DIALOG);
+                break;
+            case FORCE_CLOSE_APP:
+                performForceCloseWithFallback(targetPackage);
+                break;
+        }
+    }
+
+    private void performShutdownWithFallback() {
+        actionExecutor.execute(() -> {
+            boolean succeeded = runRootCommand("svc power shutdown || reboot -p");
+            if (!succeeded) {
+                mainHandler.post(() -> {
+                    performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
+                    Toast.makeText(
+                            ScreenTextMonitorService.this,
+                            "Root shutdown unavailable; locked screen instead",
+                            Toast.LENGTH_SHORT
+                    ).show();
+                });
+            }
+        });
+    }
+
+    private void performForceCloseWithFallback(String targetPackage) {
+        if (targetPackage == null
+                || !SAFE_PACKAGE_PATTERN.matcher(targetPackage).matches()
+                || getPackageName().equals(targetPackage)
+                || "android".equals(targetPackage)
+                || "com.android.systemui".equals(targetPackage)) {
+            performGlobalAction(GLOBAL_ACTION_HOME);
+            return;
+        }
+        actionExecutor.execute(() -> {
+            boolean succeeded = runRootCommand("am force-stop " + targetPackage);
+            if (!succeeded) {
+                mainHandler.post(() -> performGlobalAction(GLOBAL_ACTION_HOME));
+            }
+        });
+    }
+
+    private boolean runRootCommand(String command) {
+        Process process = null;
+        try {
+            process = new ProcessBuilder("su", "-c", command)
+                    .redirectErrorStream(true)
+                    .start();
+            boolean finished = process.waitFor(ROOT_CMD_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!finished) {
+                Log.w(TAG, "Root command timed out: " + command);
+                process.destroy();
+                return false;
+            }
+            int exitCode = process.exitValue();
+            if (exitCode != 0) {
+                Log.w(TAG, "Root command exited with code " + exitCode + ": " + command);
+                return false;
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to run root command: " + command, t);
+            return false;
+        } finally {
+            if (process != null) {
+                process.destroy();
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void recycleQuietly(AccessibilityNodeInfo node) {
+        if (node == null || Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return;
+        }
+        try {
+            node.recycle();
+        } catch (Throwable ignored) {
+        }
+    }
+}

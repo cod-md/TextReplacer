@@ -1,16 +1,24 @@
 package com.example.module;
 
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Typeface;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.Spinner;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.widget.SwitchCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
@@ -35,9 +43,19 @@ public class MainActivity extends AppCompatActivity {
 
     private SharedPreferences remotePrefs;
     private final HashMap<String, String> wordMap = new HashMap<>();
+    private final ArrayList<ScreenWatchRule> screenRules = new ArrayList<>();
 
     private WordAdapter adapter;
+    private ScreenWatchAdapter screenWatchAdapter;
     private Button lockPrivateDnsButton;
+    private Button tabTypedButton;
+    private Button tabScreenButton;
+    private View tabTypedIndicator;
+    private View tabScreenIndicator;
+    private View typedTabContainer;
+    private View screenTabContainer;
+    private TextView screenServiceStatusText;
+    private Button enableAccessibilityButton;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -101,6 +119,8 @@ public class MainActivity extends AppCompatActivity {
 
         addButton.setOnClickListener(v -> showWordDialog(null, null));
         lockPrivateDnsButton.setOnClickListener(v -> togglePrivateDnsLock());
+
+        setupTabsAndScreenWatch();
 
         /*
          * Connect to LSPosed/libxposed service.
@@ -484,6 +504,206 @@ public class MainActivity extends AppCompatActivity {
                 badWords,
                 wordMap
         );
+    }
+
+    private void setupTabsAndScreenWatch() {
+        tabTypedButton = findViewById(R.id.tabTypedButton);
+        tabScreenButton = findViewById(R.id.tabScreenButton);
+        tabTypedIndicator = findViewById(R.id.tabTypedIndicator);
+        tabScreenIndicator = findViewById(R.id.tabScreenIndicator);
+        typedTabContainer = findViewById(R.id.typedTabContainer);
+        screenTabContainer = findViewById(R.id.screenTabContainer);
+
+        screenServiceStatusText = findViewById(R.id.screenServiceStatusText);
+        enableAccessibilityButton = findViewById(R.id.enableAccessibilityButton);
+        SwitchCompat screenMonitorToggle = findViewById(R.id.screenMonitorToggle);
+        Button addScreenWordButton = findViewById(R.id.addScreenWordButton);
+        RecyclerView screenWordsRecyclerView = findViewById(R.id.screenWordsRecyclerView);
+
+        tabTypedButton.setOnClickListener(v -> showTab(true));
+        tabScreenButton.setOnClickListener(v -> showTab(false));
+
+        screenWordsRecyclerView.setLayoutManager(new LinearLayoutManager(this));
+        screenWatchAdapter = new ScreenWatchAdapter(new ScreenWatchAdapter.OnRuleActionListener() {
+            @Override
+            public void onEdit(ScreenWatchRule rule) {
+                showScreenWordDialog(rule);
+            }
+
+            @Override
+            public void onDelete(ScreenWatchRule rule) {
+                deleteScreenWord(rule);
+            }
+        });
+        screenWordsRecyclerView.setAdapter(screenWatchAdapter);
+
+        screenMonitorToggle.setChecked(ScreenWatchStore.isEnabled(this));
+        screenMonitorToggle.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            ScreenWatchStore.setEnabled(this, isChecked);
+            updateScreenServiceStatus();
+        });
+
+        enableAccessibilityButton.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            } catch (Exception e) {
+                Toast.makeText(
+                        this,
+                        "Could not open Accessibility Settings",
+                        Toast.LENGTH_SHORT
+                ).show();
+            }
+        });
+
+        addScreenWordButton.setOnClickListener(v -> showScreenWordDialog(null));
+
+        loadScreenWords();
+        updateScreenServiceStatus();
+        showTab(true);
+    }
+
+    private void showTab(boolean typedSelected) {
+        if (typedTabContainer == null || screenTabContainer == null) {
+            return;
+        }
+        typedTabContainer.setVisibility(typedSelected ? View.VISIBLE : View.GONE);
+        screenTabContainer.setVisibility(typedSelected ? View.GONE : View.VISIBLE);
+
+        tabTypedButton.setAlpha(typedSelected ? 1.0f : 0.6f);
+        tabTypedButton.setTypeface(null, typedSelected ? Typeface.BOLD : Typeface.NORMAL);
+        tabTypedIndicator.setBackgroundColor(typedSelected ? Color.parseColor("#2196F3") : Color.TRANSPARENT);
+
+        tabScreenButton.setAlpha(typedSelected ? 0.6f : 1.0f);
+        tabScreenButton.setTypeface(null, typedSelected ? Typeface.NORMAL : Typeface.BOLD);
+        tabScreenIndicator.setBackgroundColor(typedSelected ? Color.TRANSPARENT : Color.parseColor("#2196F3"));
+
+        if (!typedSelected) {
+            updateScreenServiceStatus();
+        }
+    }
+
+    private void updateScreenServiceStatus() {
+        if (screenServiceStatusText == null) {
+            return;
+        }
+        boolean enabledInSettings = ScreenWatchStore.isAccessibilityServiceEnabled(this);
+        boolean running = ScreenTextMonitorService.isServiceRunning();
+        boolean monitoringOn = ScreenWatchStore.isEnabled(this);
+
+        if (enabledInSettings && running) {
+            screenServiceStatusText.setText(
+                    monitoringOn
+                            ? "Accessibility Service: Active"
+                            : "Accessibility Service: Enabled (Monitoring Paused)"
+            );
+            enableAccessibilityButton.setText("Accessibility Settings");
+        } else if (enabledInSettings) {
+            screenServiceStatusText.setText("Accessibility Service: Enabled (Starting...)");
+            enableAccessibilityButton.setText("Accessibility Settings");
+        } else {
+            screenServiceStatusText.setText("Accessibility Service: Not Enabled");
+            enableAccessibilityButton.setText("Enable Accessibility Service");
+        }
+    }
+
+    private void loadScreenWords() {
+        screenRules.clear();
+        screenRules.addAll(ScreenWatchStore.loadRules(this));
+        refreshScreenList();
+    }
+
+    private void saveScreenWords() {
+        ScreenWatchStore.sortRules(screenRules);
+        boolean saved = ScreenWatchStore.saveRules(this, screenRules);
+        refreshScreenList();
+        Toast.makeText(
+                this,
+                saved ? "Screen watch rule saved" : "Failed to save rule",
+                Toast.LENGTH_SHORT
+        ).show();
+    }
+
+    private void refreshScreenList() {
+        if (screenWatchAdapter != null) {
+            screenWatchAdapter.updateData(screenRules);
+        }
+    }
+
+    private void showScreenWordDialog(ScreenWatchRule existingRule) {
+        View view = getLayoutInflater().inflate(R.layout.dialog_add_screen_word, null);
+        EditText wordInput = view.findViewById(R.id.screenWordInput);
+        Spinner actionSpinner = view.findViewById(R.id.screenActionSpinner);
+
+        ArrayAdapter<String> spinnerAdapter = new ArrayAdapter<>(
+                this,
+                android.R.layout.simple_spinner_item,
+                ScreenWatchAction.getDisplayLabels()
+        );
+        spinnerAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        actionSpinner.setAdapter(spinnerAdapter);
+
+        if (existingRule != null) {
+            wordInput.setText(existingRule.word);
+            actionSpinner.setSelection(existingRule.action.getPosition());
+        } else {
+            actionSpinner.setSelection(ScreenWatchAction.DEFAULT.getPosition());
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(existingRule == null ? "Add Screen Word" : "Edit Screen Word")
+                .setView(view)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton(existingRule == null ? "Add" : "Save", null)
+                .create();
+
+        dialog.setOnShowListener(d ->
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                    String newWord = wordInput.getText() != null
+                            ? wordInput.getText().toString().trim()
+                            : "";
+                    if (newWord.isEmpty()) {
+                        wordInput.setError("Enter a word or phrase");
+                        return;
+                    }
+
+                    ScreenWatchAction selectedAction =
+                            ScreenWatchAction.fromPosition(actionSpinner.getSelectedItemPosition());
+
+                    for (int i = screenRules.size() - 1; i >= 0; i--) {
+                        ScreenWatchRule r = screenRules.get(i);
+                        boolean matchesEdited = existingRule != null
+                                && r.word.equalsIgnoreCase(existingRule.word);
+                        boolean matchesDuplicate = r.word.equalsIgnoreCase(newWord);
+                        if (matchesEdited || matchesDuplicate) {
+                            screenRules.remove(i);
+                        }
+                    }
+
+                    screenRules.add(new ScreenWatchRule(newWord, selectedAction));
+                    saveScreenWords();
+                    dialog.dismiss();
+                })
+        );
+
+        dialog.show();
+    }
+
+    private void deleteScreenWord(ScreenWatchRule rule) {
+        new AlertDialog.Builder(this)
+                .setTitle("Delete screen word?")
+                .setMessage("\"" + rule.word + "\" will be removed from Screen Watch.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete", (dialog, which) -> {
+                    screenRules.removeIf(r -> r.word.equalsIgnoreCase(rule.word));
+                    saveScreenWords();
+                })
+                .show();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updateScreenServiceStatus();
     }
 
     @Override

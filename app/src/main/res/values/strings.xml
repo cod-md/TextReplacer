@@ -1,4 +1,6 @@
 <resources>
     <string name="app_name">Xposed Module Template</string>
     <string name="xposed_description">This is an Xposed module template based on libxposed.</string>
+    <string name="screen_monitor_service_label">Text Replacer Screen Monitor</string>
+    <string name="screen_monitor_service_description">Detects configured words shown on screen and runs the chosen action (default: turn off device).</string>
 </resources>
