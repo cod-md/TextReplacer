@@ -14,7 +14,8 @@ public enum ScreenWatchAction {
     GO_HOME("GO_HOME", "Go to Home screen", 20),
     GO_BACK("GO_BACK", "Go Back", 10),
     FORCE_CLOSE_APP("FORCE_CLOSE_APP", "Force-close app", 30),
-    POWER_MENU("POWER_MENU", "Open Power Menu", 40);
+    POWER_MENU("POWER_MENU", "Open Power Menu", 40),
+    VIBRATE("VIBRATE", "Vibrate device", 5);
 
     public static final ScreenWatchAction DEFAULT = SHUT_DOWN;
 

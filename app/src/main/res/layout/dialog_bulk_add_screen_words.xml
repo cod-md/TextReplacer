@@ -56,7 +56,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="Default is Turn off device (Shut down via root). Existing duplicates will be updated to the selected actions, which run in safe order (Go Back → Home → Force-close → Power Menu → Lock → Shut down)."
+            android:text="Default is Turn off device (Shut down via root). Existing duplicates will be updated to the selected actions, which run in safe order (Vibrate → Go Back → Home → Force-close → Power Menu → Lock → Shut down)."
             android:textSize="12sp"
             android:alpha="0.75" />
 

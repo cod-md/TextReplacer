@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService;
 import android.content.SharedPreferences;
 import android.content.res.Resources;
 import android.graphics.Rect;
+import android.media.AudioAttributes;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -12,6 +13,10 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.VibrationAttributes;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
@@ -701,6 +706,7 @@ public class ScreenTextMonitorService extends AccessibilityService
         final List<ScreenWatchAction> ordered = ScreenWatchAction.normalizeActions(actions);
         final boolean hasGoHome = ordered.contains(ScreenWatchAction.GO_HOME);
         final boolean hasLockScreen = ordered.contains(ScreenWatchAction.LOCK_SCREEN);
+        final boolean hasShutDown = ordered.contains(ScreenWatchAction.SHUT_DOWN);
 
         actionExecutor.execute(() -> {
             boolean didGoHome = false;
@@ -708,6 +714,9 @@ public class ScreenTextMonitorService extends AccessibilityService
 
             for (ScreenWatchAction action : ordered) {
                 switch (action) {
+                    case VIBRATE:
+                        performVibration(hasShutDown);
+                        break;
                     case GO_BACK:
                         performGlobalActionAndWait(GLOBAL_ACTION_BACK);
                         break;
@@ -752,6 +761,43 @@ public class ScreenTextMonitorService extends AccessibilityService
                 }
             }
         });
+    }
+
+    @SuppressWarnings("deprecation")
+    private void performVibration(boolean waitBeforeShutdown) {
+        try {
+            Vibrator vibrator = null;
+            VibratorManager vibratorManager = (VibratorManager) getSystemService(VIBRATOR_MANAGER_SERVICE);
+            if (vibratorManager != null) {
+                vibrator = vibratorManager.getDefaultVibrator();
+            }
+            if (vibrator == null) {
+                vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            }
+            if (vibrator == null || !vibrator.hasVibrator()) {
+                Log.w(TAG, "No vibrator available on device");
+                return;
+            }
+            VibrationEffect effect = VibrationEffect.createWaveform(new long[]{0, 220, 120, 280}, -1);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                VibrationAttributes attrs = new VibrationAttributes.Builder()
+                        .setUsage(VibrationAttributes.USAGE_ALARM)
+                        .build();
+                vibrator.vibrate(effect, attrs);
+            } else {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .build();
+                vibrator.vibrate(effect, attrs);
+            }
+            if (waitBeforeShutdown) {
+                Thread.sleep(300L);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to vibrate device", t);
+        }
     }
 
     private void performGlobalActionAndWait(int globalAction) {
