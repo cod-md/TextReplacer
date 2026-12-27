@@ -806,6 +806,23 @@ public class ScreenTextMonitorService extends AccessibilityService
     @SuppressWarnings("deprecation")
     private void performVibration(boolean waitBeforeShutdown) {
         try {
+            // Primary path on rooted devices: cmd vibrator_manager bypasses background/OEM/DND suppression
+            // (notably on MIUI/HyperOS where AccessibilityService.Vibrator calls can be silently dropped).
+            String rootVibrateCmd =
+                    "(cmd vibrator_manager synced -f oneshot 220 && sleep 0.34 && cmd vibrator_manager synced -f oneshot 280) >/dev/null 2>&1 "
+                            + "|| (cmd vibrator_manager synced oneshot 220 && sleep 0.34 && cmd vibrator_manager synced oneshot 280) >/dev/null 2>&1 "
+                            + "|| cmd vibrator_manager oneshot 400 >/dev/null 2>&1 "
+                            + "|| cmd vibrator vibrate 400 >/dev/null 2>&1 "
+                            + "|| ( [ -w /sys/class/timed_output/vibrator/enable ] && echo 400 > /sys/class/timed_output/vibrator/enable )";
+            boolean rootOk = runRootCommand(rootVibrateCmd);
+            if (rootOk) {
+                Log.i(TAG, "Triggered vibration via root vibrator command");
+                if (waitBeforeShutdown) {
+                    Thread.sleep(300L);
+                }
+                return;
+            }
+
             Vibrator vibrator = null;
             VibratorManager vibratorManager = (VibratorManager) getSystemService(VIBRATOR_MANAGER_SERVICE);
             if (vibratorManager != null) {
@@ -818,18 +835,29 @@ public class ScreenTextMonitorService extends AccessibilityService
                 Log.w(TAG, "No vibrator available on device");
                 return;
             }
-            VibrationEffect effect = VibrationEffect.createWaveform(new long[]{0, 220, 120, 280}, -1);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                VibrationAttributes attrs = new VibrationAttributes.Builder()
-                        .setUsage(VibrationAttributes.USAGE_ALARM)
-                        .build();
-                vibrator.vibrate(effect, attrs);
-            } else {
-                AudioAttributes attrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .build();
-                vibrator.vibrate(effect, attrs);
+
+            VibrationEffect effect = vibrator.hasAmplitudeControl()
+                    ? VibrationEffect.createWaveform(new long[]{0, 250, 120, 300}, new int[]{0, 255, 0, 255}, -1)
+                    : VibrationEffect.createOneShot(450L, VibrationEffect.DEFAULT_AMPLITUDE);
+
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    VibrationAttributes attrs = new VibrationAttributes.Builder()
+                            .setUsage(VibrationAttributes.USAGE_ACCESSIBILITY)
+                            .build();
+                    vibrator.vibrate(effect, attrs);
+                } else {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                            .build();
+                    vibrator.vibrate(effect, attrs);
+                }
+                Log.i(TAG, "Triggered vibration via Vibrator API (USAGE_ACCESSIBILITY)");
+            } catch (Throwable attrErr) {
+                Log.w(TAG, "Vibrator API with accessibility attributes failed, retrying default", attrErr);
+                vibrator.vibrate(effect);
             }
+
             if (waitBeforeShutdown) {
                 Thread.sleep(300L);
             }
