@@ -2,9 +2,12 @@ package com.example.module;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.SharedPreferences;
+import android.content.res.Resources;
+import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -15,6 +18,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -25,6 +29,7 @@ public class ScreenTextMonitorService extends AccessibilityService
 
     private static final String TAG = "TextReplacerScreen";
     private static final long SCAN_INTERVAL_MS = 250L;
+    private static final long CONFIRM_DELAY_MS = 250L;
     private static final long ACTION_COOLDOWN_MS = 3000L;
     private static final long ROOT_CMD_TIMEOUT_SECONDS = 5L;
     private static final int MAX_NODES_PER_WINDOW = 800;
@@ -43,10 +48,17 @@ public class ScreenTextMonitorService extends AccessibilityService
     private long lastScanTimeMs = 0L;
     private long lastActionTimeMs = 0L;
     private boolean scanScheduled = false;
+    private boolean confirmScheduled = false;
+    private MatchResult pendingMatch = null;
 
     private final Runnable scheduledScanRunnable = () -> {
         scanScheduled = false;
         performScreenScan();
+    };
+
+    private final Runnable confirmScanRunnable = () -> {
+        confirmScheduled = false;
+        performConfirmationScan();
     };
 
     private static final class NormalizedRule {
@@ -58,6 +70,30 @@ public class ScreenTextMonitorService extends AccessibilityService
             this.originalWord = originalWord;
             this.lowerWord = originalWord.toLowerCase(Locale.ROOT);
             this.action = action != null ? action : ScreenWatchAction.DEFAULT;
+        }
+    }
+
+    private static final class TextMatch {
+        final NormalizedRule rule;
+        final String field;
+
+        TextMatch(NormalizedRule rule, String field) {
+            this.rule = rule;
+            this.field = field;
+        }
+    }
+
+    private static final class MatchResult {
+        final NormalizedRule rule;
+        final String targetPackage;
+        final String field;
+        final Rect bounds;
+
+        MatchResult(NormalizedRule rule, String targetPackage, String field, Rect bounds) {
+            this.rule = rule;
+            this.targetPackage = targetPackage;
+            this.field = field;
+            this.bounds = bounds;
         }
     }
 
@@ -95,6 +131,7 @@ public class ScreenTextMonitorService extends AccessibilityService
         synchronized (rulesLock) {
             activeRules = normalized;
         }
+        mainHandler.post(this::cancelPendingConfirmation);
         Log.i(TAG, "Loaded " + normalized.size() + " screen watch rules (enabled=" + monitoringEnabled + ")");
     }
 
@@ -110,6 +147,9 @@ public class ScreenTextMonitorService extends AccessibilityService
         if (now - lastActionTimeMs < ACTION_COOLDOWN_MS) {
             return;
         }
+        if (confirmScheduled) {
+            return;
+        }
         long elapsed = now - lastScanTimeMs;
         if (elapsed >= SCAN_INTERVAL_MS && !scanScheduled) {
             performScreenScan();
@@ -122,20 +162,30 @@ public class ScreenTextMonitorService extends AccessibilityService
 
     @Override
     public void onInterrupt() {
-        mainHandler.removeCallbacks(scheduledScanRunnable);
-        scanScheduled = false;
+        cancelScheduledWork();
     }
 
     @Override
     public void onDestroy() {
         serviceRunning = false;
-        mainHandler.removeCallbacks(scheduledScanRunnable);
-        scanScheduled = false;
+        cancelScheduledWork();
         if (prefs != null) {
             prefs.unregisterOnSharedPreferenceChangeListener(this);
         }
         actionExecutor.shutdownNow();
         super.onDestroy();
+    }
+
+    private void cancelScheduledWork() {
+        mainHandler.removeCallbacks(scheduledScanRunnable);
+        scanScheduled = false;
+        cancelPendingConfirmation();
+    }
+
+    private void cancelPendingConfirmation() {
+        mainHandler.removeCallbacks(confirmScanRunnable);
+        confirmScheduled = false;
+        pendingMatch = null;
     }
 
     private List<NormalizedRule> getRulesSnapshot() {
@@ -145,7 +195,7 @@ public class ScreenTextMonitorService extends AccessibilityService
     }
 
     private void performScreenScan() {
-        if (!monitoringEnabled) {
+        if (!monitoringEnabled || confirmScheduled) {
             return;
         }
         List<NormalizedRule> rules = getRulesSnapshot();
@@ -158,22 +208,94 @@ public class ScreenTextMonitorService extends AccessibilityService
         }
         lastScanTimeMs = now;
 
+        MatchResult match = findScreenMatch(rules);
+        if (match != null) {
+            scheduleConfirmation(match);
+        }
+    }
+
+    private void scheduleConfirmation(MatchResult match) {
+        pendingMatch = match;
+        confirmScheduled = true;
+        mainHandler.removeCallbacks(scheduledScanRunnable);
+        scanScheduled = false;
+        mainHandler.removeCallbacks(confirmScanRunnable);
+        mainHandler.postDelayed(confirmScanRunnable, CONFIRM_DELAY_MS);
+        Log.d(TAG, "Pending screen word [" + match.rule.originalWord + "] (pkg=" + match.targetPackage
+                + ", field=" + match.field + ", bounds=" + match.bounds.toShortString() + ")");
+    }
+
+    private void performConfirmationScan() {
+        MatchResult pending = pendingMatch;
+        pendingMatch = null;
+
+        if (pending == null || !monitoringEnabled) {
+            return;
+        }
+        List<NormalizedRule> rules = getRulesSnapshot();
+        if (rules.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastActionTimeMs < ACTION_COOLDOWN_MS) {
+            return;
+        }
+        lastScanTimeMs = now;
+
+        MatchResult confirmed = findScreenMatch(rules);
+        if (confirmed == null) {
+            Log.d(TAG, "Discarded transient screen match [" + pending.rule.originalWord
+                    + "] (pkg=" + pending.targetPackage + ")");
+            return;
+        }
+
+        if (Objects.equals(confirmed.targetPackage, pending.targetPackage)
+                && confirmed.rule.lowerWord.equals(pending.rule.lowerWord)) {
+            triggerRule(confirmed);
+        } else {
+            scheduleConfirmation(confirmed);
+        }
+    }
+
+    private MatchResult findScreenMatch(List<NormalizedRule> rules) {
         String ownPackage = getPackageName();
+        int activeWindowId = -1;
         String activePackage = null;
+
+        List<AccessibilityWindowInfo> windows = null;
+        try {
+            windows = getWindows();
+        } catch (Throwable t) {
+            Log.e(TAG, "Error retrieving windows", t);
+        }
+
         AccessibilityNodeInfo activeRoot = null;
         try {
             activeRoot = getRootInActiveWindow();
             if (activeRoot != null) {
+                activeWindowId = activeRoot.getWindowId();
                 CharSequence pkgSeq = activeRoot.getPackageName();
                 activePackage = pkgSeq != null ? pkgSeq.toString() : null;
+
                 if (ownPackage.equals(activePackage)) {
                     // Never trigger while viewing or editing inside Text Replacer itself.
-                    return;
+                    return null;
                 }
-                NormalizedRule match = scanNodeTree(activeRoot, rules);
-                if (match != null) {
-                    triggerRule(match, activePackage);
-                    return;
+
+                AccessibilityWindowInfo matchingActiveWindow = findWindowById(windows, activeWindowId);
+                boolean activeIsAppWindow;
+                if (matchingActiveWindow != null) {
+                    activeIsAppWindow = matchingActiveWindow.getType() == AccessibilityWindowInfo.TYPE_APPLICATION;
+                } else {
+                    activeIsAppWindow = !isIgnoredSystemPackage(activePackage);
+                }
+
+                if (activeIsAppWindow && !isIgnoredSystemPackage(activePackage)) {
+                    Rect activeBounds = getWindowBounds(matchingActiveWindow);
+                    MatchResult match = scanNodeTree(activeRoot, activePackage, activeBounds, rules, ownPackage);
+                    if (match != null) {
+                        return match;
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -182,22 +304,21 @@ public class ScreenTextMonitorService extends AccessibilityService
             recycleQuietly(activeRoot);
         }
 
-        List<AccessibilityWindowInfo> windows;
-        try {
-            windows = getWindows();
-        } catch (Throwable t) {
-            Log.e(TAG, "Error retrieving windows", t);
-            return;
-        }
         if (windows == null) {
-            return;
+            return null;
         }
 
+        // Scan other visible application windows (e.g., split-screen, PiP, freeform).
+        // Non-application windows (system UI, notifications, IME keyboard, overlays) are skipped,
+        // and matches are always attributed to the matched window's own package.
         for (AccessibilityWindowInfo window : windows) {
             if (window == null) {
                 continue;
             }
-            if (window.getType() == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
+            if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                continue;
+            }
+            if (activeWindowId != -1 && window.getId() == activeWindowId) {
                 continue;
             }
             AccessibilityNodeInfo windowRoot = null;
@@ -208,18 +329,17 @@ public class ScreenTextMonitorService extends AccessibilityService
                 }
                 CharSequence pkgSeq = windowRoot.getPackageName();
                 String windowPkg = pkgSeq != null ? pkgSeq.toString() : null;
-                if (ownPackage.equals(windowPkg)) {
+                if (ownPackage.equals(windowPkg) || isIgnoredSystemPackage(windowPkg)) {
                     continue;
                 }
-                if (activePackage != null && activePackage.equals(windowPkg)) {
+                if (activeWindowId == -1 && activePackage != null && activePackage.equals(windowPkg)) {
                     // Active window root was already scanned above.
                     continue;
                 }
-                NormalizedRule match = scanNodeTree(windowRoot, rules);
+                Rect windowBounds = getWindowBounds(window);
+                MatchResult match = scanNodeTree(windowRoot, windowPkg, windowBounds, rules, ownPackage);
                 if (match != null) {
-                    String targetPkg = activePackage != null ? activePackage : windowPkg;
-                    triggerRule(match, targetPkg);
-                    return;
+                    return match;
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "Error scanning window", t);
@@ -227,11 +347,49 @@ public class ScreenTextMonitorService extends AccessibilityService
                 recycleQuietly(windowRoot);
             }
         }
+        return null;
     }
 
-    private NormalizedRule scanNodeTree(AccessibilityNodeInfo root, List<NormalizedRule> rules) {
+    private AccessibilityWindowInfo findWindowById(List<AccessibilityWindowInfo> windows, int windowId) {
+        if (windows == null || windowId == -1) {
+            return null;
+        }
+        for (AccessibilityWindowInfo window : windows) {
+            if (window != null && window.getId() == windowId) {
+                return window;
+            }
+        }
+        return null;
+    }
+
+    private Rect getWindowBounds(AccessibilityWindowInfo window) {
+        Rect rect = new Rect();
+        if (window != null) {
+            window.getBoundsInScreen(rect);
+        }
+        if (rect.isEmpty()) {
+            DisplayMetrics dm = Resources.getSystem().getDisplayMetrics();
+            if (dm != null && dm.widthPixels > 0 && dm.heightPixels > 0) {
+                rect.set(0, 0, dm.widthPixels, dm.heightPixels);
+            }
+        }
+        return rect;
+    }
+
+    private boolean isIgnoredSystemPackage(String pkg) {
+        return "android".equals(pkg) || "com.android.systemui".equals(pkg);
+    }
+
+    private MatchResult scanNodeTree(
+            AccessibilityNodeInfo root,
+            String windowPackage,
+            Rect windowBounds,
+            List<NormalizedRule> rules,
+            String ownPackage
+    ) {
         ArrayDeque<AccessibilityNodeInfo> queue = new ArrayDeque<>();
         queue.add(root);
+        Rect tempBounds = new Rect();
         int visited = 0;
 
         try {
@@ -244,17 +402,24 @@ public class ScreenTextMonitorService extends AccessibilityService
 
                 boolean isRoot = (node == root);
                 try {
-                    if (node.isVisibleToUser()) {
-                        NormalizedRule matched = matchNode(node, rules);
+                    if (!node.isVisibleToUser()) {
+                        continue;
+                    }
+                    CharSequence nodePkgSeq = node.getPackageName();
+                    if (nodePkgSeq != null && ownPackage.contentEquals(nodePkgSeq)) {
+                        continue;
+                    }
+                    if (hasVisibleBounds(node, windowBounds, tempBounds)) {
+                        TextMatch matched = matchNode(node, rules);
                         if (matched != null) {
-                            return matched;
+                            return new MatchResult(matched.rule, windowPackage, matched.field, new Rect(tempBounds));
                         }
-                        int childCount = node.getChildCount();
-                        for (int i = 0; i < childCount && (visited + queue.size()) < MAX_NODES_PER_WINDOW; i++) {
-                            AccessibilityNodeInfo child = node.getChild(i);
-                            if (child != null) {
-                                queue.add(child);
-                            }
+                    }
+                    int childCount = node.getChildCount();
+                    for (int i = 0; i < childCount && (visited + queue.size()) < MAX_NODES_PER_WINDOW; i++) {
+                        AccessibilityNodeInfo child = node.getChild(i);
+                        if (child != null) {
+                            queue.add(child);
                         }
                     }
                 } finally {
@@ -274,16 +439,24 @@ public class ScreenTextMonitorService extends AccessibilityService
         return null;
     }
 
-    private NormalizedRule matchNode(AccessibilityNodeInfo node, List<NormalizedRule> rules) {
+    private boolean hasVisibleBounds(AccessibilityNodeInfo node, Rect windowBounds, Rect outBounds) {
+        node.getBoundsInScreen(outBounds);
+        if (outBounds.width() <= 0 || outBounds.height() <= 0) {
+            return false;
+        }
+        return windowBounds.isEmpty() || Rect.intersects(windowBounds, outBounds);
+    }
+
+    private TextMatch matchNode(AccessibilityNodeInfo node, List<NormalizedRule> rules) {
         NormalizedRule matched = matchText(node.getText(), rules);
         if (matched != null) {
-            return matched;
+            return new TextMatch(matched, "text");
         }
         matched = matchText(node.getContentDescription(), rules);
         if (matched != null) {
-            return matched;
+            return new TextMatch(matched, "contentDescription");
         }
-        return matchText(node.getStateDescription(), rules);
+        return null;
     }
 
     private NormalizedRule matchText(CharSequence text, List<NormalizedRule> rules) {
@@ -292,20 +465,52 @@ public class ScreenTextMonitorService extends AccessibilityService
         }
         String lower = text.toString().toLowerCase(Locale.ROOT);
         for (NormalizedRule rule : rules) {
-            if (lower.contains(rule.lowerWord)) {
+            if (containsWholeWord(lower, rule.lowerWord)) {
                 return rule;
             }
         }
         return null;
     }
 
-    private void triggerRule(NormalizedRule rule, String targetPackage) {
-        lastActionTimeMs = System.currentTimeMillis();
-        mainHandler.removeCallbacks(scheduledScanRunnable);
-        scanScheduled = false;
+    static boolean containsWholeWord(String lowerText, String lowerWord) {
+        if (lowerText == null || lowerWord == null || lowerWord.isEmpty()) {
+            return false;
+        }
+        int textLen = lowerText.length();
+        int wordLen = lowerWord.length();
+        if (wordLen > textLen) {
+            return false;
+        }
+        int searchFrom = 0;
+        while (searchFrom <= textLen - wordLen) {
+            int idx = lowerText.indexOf(lowerWord, searchFrom);
+            if (idx < 0) {
+                return false;
+            }
+            int end = idx + wordLen;
+            boolean startBoundary = (idx == 0) || !isWordChar(lowerText.codePointBefore(idx));
+            boolean endBoundary = (end == textLen) || !isWordChar(lowerText.codePointAt(end));
+            if (startBoundary && endBoundary) {
+                return true;
+            }
+            searchFrom = idx + 1;
+        }
+        return false;
+    }
 
-        Log.i(TAG, "Matched screen word [" + rule.originalWord + "] -> action " + rule.action.getId()
-                + " (pkg=" + targetPackage + ")");
+    private static boolean isWordChar(int codePoint) {
+        return Character.isLetterOrDigit(codePoint);
+    }
+
+    private void triggerRule(MatchResult match) {
+        lastActionTimeMs = System.currentTimeMillis();
+        cancelScheduledWork();
+
+        NormalizedRule rule = match.rule;
+        String targetPackage = match.targetPackage;
+        Log.i(TAG, "Confirmed screen word [" + rule.originalWord + "] -> action " + rule.action.getId()
+                + " (pkg=" + targetPackage + ", field=" + match.field
+                + ", bounds=" + match.bounds.toShortString() + ")");
 
         switch (rule.action) {
             case SHUT_DOWN:
@@ -349,8 +554,7 @@ public class ScreenTextMonitorService extends AccessibilityService
         if (targetPackage == null
                 || !SAFE_PACKAGE_PATTERN.matcher(targetPackage).matches()
                 || getPackageName().equals(targetPackage)
-                || "android".equals(targetPackage)
-                || "com.android.systemui".equals(targetPackage)) {
+                || isIgnoredSystemPackage(targetPackage)) {
             performGlobalAction(GLOBAL_ACTION_HOME);
             return;
         }
