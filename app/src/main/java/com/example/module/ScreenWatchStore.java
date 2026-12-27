@@ -18,9 +18,12 @@ public final class ScreenWatchStore {
     public static final String PREFS_NAME = "screen_monitor_prefs";
     public static final String KEY_RULES_JSON = "screen_rules_json";
     public static final String KEY_ENABLED = "screen_monitor_enabled";
+    public static final String KEY_BLOCK_VPN = "block_vpn";
+    public static final String KEY_BLOCK_DPI_TUNNEL = "block_dpi_tunnel";
 
     private static final String JSON_WORD = "word";
     private static final String JSON_ACTION = "action";
+    private static final String JSON_ACTIONS = "actions";
 
     private ScreenWatchStore() {
     }
@@ -37,6 +40,22 @@ public final class ScreenWatchStore {
         getPrefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply();
     }
 
+    public static boolean isVpnBlocked(Context context) {
+        return getPrefs(context).getBoolean(KEY_BLOCK_VPN, false);
+    }
+
+    public static void setVpnBlocked(Context context, boolean blocked) {
+        getPrefs(context).edit().putBoolean(KEY_BLOCK_VPN, blocked).apply();
+    }
+
+    public static boolean isDpiTunnelBlocked(Context context) {
+        return getPrefs(context).getBoolean(KEY_BLOCK_DPI_TUNNEL, false);
+    }
+
+    public static void setDpiTunnelBlocked(Context context, boolean blocked) {
+        getPrefs(context).edit().putBoolean(KEY_BLOCK_DPI_TUNNEL, blocked).apply();
+    }
+
     public static ArrayList<ScreenWatchRule> loadRules(Context context) {
         ArrayList<ScreenWatchRule> rules = new ArrayList<>();
         String jsonString = getPrefs(context).getString(KEY_RULES_JSON, "[]");
@@ -51,8 +70,21 @@ public final class ScreenWatchStore {
                 if (word.isEmpty()) {
                     continue;
                 }
-                String actionId = obj.optString(JSON_ACTION, ScreenWatchAction.DEFAULT.getId());
-                rules.add(new ScreenWatchRule(word, ScreenWatchAction.fromId(actionId)));
+                ArrayList<ScreenWatchAction> parsedActions = new ArrayList<>();
+                JSONArray actionsArray = obj.optJSONArray(JSON_ACTIONS);
+                if (actionsArray != null) {
+                    for (int j = 0; j < actionsArray.length(); j++) {
+                        ScreenWatchAction parsed = ScreenWatchAction.fromIdOrNull(actionsArray.optString(j, null));
+                        if (parsed != null) {
+                            parsedActions.add(parsed);
+                        }
+                    }
+                }
+                if (parsedActions.isEmpty()) {
+                    String actionId = obj.optString(JSON_ACTION, ScreenWatchAction.DEFAULT.getId());
+                    parsedActions.add(ScreenWatchAction.fromId(actionId));
+                }
+                rules.add(new ScreenWatchRule(word, parsedActions));
             }
         } catch (JSONException e) {
             e.printStackTrace();
@@ -70,7 +102,12 @@ public final class ScreenWatchStore {
                 }
                 JSONObject obj = new JSONObject();
                 obj.put(JSON_WORD, rule.word.trim());
-                obj.put(JSON_ACTION, rule.action.getId());
+                obj.put(JSON_ACTION, rule.getPrimaryAction().getId());
+                JSONArray actionsArray = new JSONArray();
+                for (ScreenWatchAction action : rule.actions) {
+                    actionsArray.put(action.getId());
+                }
+                obj.put(JSON_ACTIONS, actionsArray);
                 array.put(obj);
             }
             getPrefs(context).edit().putString(KEY_RULES_JSON, array.toString()).apply();

@@ -1,48 +1,64 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout
+<ScrollView
     xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="wrap_content"
-    android:orientation="vertical"
-    android:padding="12dp">
+    android:layout_height="wrap_content">
 
-    <TextView
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Paste or type words/phrases (one per line or comma-separated):"
-        android:textSize="13sp"
-        android:paddingBottom="8dp" />
+        android:orientation="vertical"
+        android:padding="12dp">
 
-    <EditText
-        android:id="@+id/bulkScreenWordsInput"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:minLines="5"
-        android:maxLines="10"
-        android:gravity="top|start"
-        android:inputType="textMultiLine|textNoSuggestions"
-        android:hint="word1&#10;word2&#10;phrase three" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Paste or type words/phrases (one per line or comma-separated):"
+            android:textSize="13sp"
+            android:paddingBottom="8dp" />
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="14dp"
-        android:text="Action for all added words"
-        android:textSize="14sp"
-        android:textStyle="bold" />
+        <EditText
+            android:id="@+id/bulkScreenWordsInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minLines="5"
+            android:maxLines="10"
+            android:gravity="top|start"
+            android:inputType="textMultiLine|textNoSuggestions"
+            android:hint="word1&#10;word2&#10;phrase three" />
 
-    <Spinner
-        android:id="@+id/bulkScreenActionSpinner"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="Actions for all added words (select one or more)"
+            android:textSize="14sp"
+            android:textStyle="bold" />
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:text="Default is Turn off device (Shut down via root). Existing duplicates will be updated to the selected action."
-        android:textSize="12sp"
-        android:alpha="0.75" />
+        <LinearLayout
+            android:id="@+id/bulkScreenActionsContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="vertical" />
 
-</LinearLayout>
+        <TextView
+            android:id="@+id/bulkScreenActionsError"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Select at least one action"
+            android:textColor="#D32F2F"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Default is Turn off device (Shut down via root). Existing duplicates will be updated to the selected actions, which run in safe order (Go Back → Home → Force-close → Power Menu → Lock → Shut down)."
+            android:textSize="12sp"
+            android:alpha="0.75" />
+
+    </LinearLayout>
+</ScrollView>

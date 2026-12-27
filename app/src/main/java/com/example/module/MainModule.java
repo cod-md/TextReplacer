@@ -34,7 +34,10 @@ public class MainModule extends XposedModule {
     private static final String PREFS_NAME = "mod_prefs";
     private static final String WORD_MAP_KEY = "word_map";
     private static final String LOCK_PRIVATE_DNS_KEY = "lock_private_dns";
+    private static final String BLOCK_VPN_KEY = "block_vpn";
+    private static final String BLOCK_DPI_TUNNEL_KEY = "block_dpi_tunnel";
     private static final String DISALLOW_CONFIG_PRIVATE_DNS = "no_config_private_dns";
+    private static final String DISALLOW_CONFIG_VPN = "no_config_vpn";
 
     private final Set<Class<?>> hookedClasses = new HashSet<>();
     private final ThreadLocal<Boolean> isInternalEdit = ThreadLocal.withInitial(() -> false);
@@ -97,16 +100,28 @@ public class MainModule extends XposedModule {
         }
     }
 
-    private boolean isPrivateDnsLocked() {
+    private boolean isRemoteFlagEnabled(String key) {
         try {
             if (remotePrefs == null) {
                 remotePrefs = getRemotePreferences(PREFS_NAME);
             }
-            return remotePrefs != null && remotePrefs.getBoolean(LOCK_PRIVATE_DNS_KEY, false);
+            return remotePrefs != null && remotePrefs.getBoolean(key, false);
         } catch (Throwable t) {
-            log(6, TAG, "Failed to read Private DNS lock state", t);
+            log(6, TAG, "Failed to read flag " + key, t);
             return false;
         }
+    }
+
+    private boolean isPrivateDnsLocked() {
+        return isRemoteFlagEnabled(LOCK_PRIVATE_DNS_KEY);
+    }
+
+    private boolean isVpnBlocked() {
+        return isRemoteFlagEnabled(BLOCK_VPN_KEY);
+    }
+
+    private boolean isDpiTunnelBlocked() {
+        return isRemoteFlagEnabled(BLOCK_DPI_TUNNEL_KEY);
     }
 
     private boolean isPrivateDnsKey(Object arg) {
@@ -114,6 +129,16 @@ public class MainModule extends XposedModule {
             return false;
         }
         return ((String) arg).toLowerCase(Locale.ROOT).contains("private_dns");
+    }
+
+    private boolean isGlobalProxyKey(Object arg) {
+        if (!(arg instanceof String)) {
+            return false;
+        }
+        String key = ((String) arg).toLowerCase(Locale.ROOT);
+        return key.equals("http_proxy")
+                || key.startsWith("global_http_proxy")
+                || key.equals("global_proxy_pac_url");
     }
 
     private void installPrivateDnsLockHooks(ClassLoader classLoader) {
@@ -153,10 +178,14 @@ public class MainModule extends XposedModule {
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         List<Object> args = chain.getArgs();
-                        if (args != null && !args.isEmpty()
-                                && DISALLOW_CONFIG_PRIVATE_DNS.equals(args.get(0))
-                                && isPrivateDnsLocked()) {
-                            return true;
+                        if (args != null && !args.isEmpty()) {
+                            Object restriction = args.get(0);
+                            if (DISALLOW_CONFIG_PRIVATE_DNS.equals(restriction) && isPrivateDnsLocked()) {
+                                return true;
+                            }
+                            if (DISALLOW_CONFIG_VPN.equals(restriction) && isVpnBlocked()) {
+                                return true;
+                            }
                         }
                         return chain.proceed();
                     });
@@ -179,11 +208,18 @@ public class MainModule extends XposedModule {
                             .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                             .intercept(chain -> {
                                 List<Object> args = chain.getArgs();
-                                if (args != null && args.size() >= 2
-                                        && isPrivateDnsKey(args.get(1))
-                                        && isPrivateDnsLocked()) {
-                                    log(4, TAG, "Blocked " + settingsTableClass.getSimpleName() + "." + name + " for key: " + args.get(1));
-                                    return false;
+                                if (args != null && args.size() >= 2) {
+                                    Object key = args.get(1);
+                                    if (isPrivateDnsKey(key) && isPrivateDnsLocked()) {
+                                        log(4, TAG, "Blocked " + settingsTableClass.getSimpleName() + "." + name + " for key: " + key);
+                                        return false;
+                                    }
+                                    if (settingsTableClass == Settings.Global.class
+                                            && isGlobalProxyKey(key)
+                                            && isDpiTunnelBlocked()) {
+                                        log(4, TAG, "Blocked Settings.Global." + name + " for proxy key: " + key);
+                                        return false;
+                                    }
                                 }
                                 return chain.proceed();
                             });
@@ -192,7 +228,7 @@ public class MainModule extends XposedModule {
                 }
             }
         }
-        log(4, TAG, "Installed Private DNS write guards on " + settingsTableClass.getSimpleName());
+        log(4, TAG, "Installed Private DNS / Proxy write guards on " + settingsTableClass.getSimpleName());
     }
 
     private void loadDictionary() {

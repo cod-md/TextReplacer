@@ -9,10 +9,10 @@ import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
-import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
-import android.widget.Spinner;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -28,6 +28,8 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import io.github.libxposed.service.XposedService;
@@ -38,6 +40,8 @@ public class MainActivity extends AppCompatActivity {
     private static final String PREFS_NAME = "mod_prefs";
     private static final String WORD_MAP_KEY = "word_map";
     private static final String LOCK_PRIVATE_DNS_KEY = "lock_private_dns";
+    private static final String BLOCK_VPN_KEY = "block_vpn";
+    private static final String BLOCK_DPI_TUNNEL_KEY = "block_dpi_tunnel";
     private static final String REQUIRED_LINE_1 = "Wallahi i am fully aware of what i am doing";
     private static final String REQUIRED_LINE_2 = "And its not something that ruins my life";
 
@@ -48,6 +52,8 @@ public class MainActivity extends AppCompatActivity {
     private WordAdapter adapter;
     private ScreenWatchAdapter screenWatchAdapter;
     private Button lockPrivateDnsButton;
+    private Button blockVpnButton;
+    private Button blockDpiTunnelButton;
     private Button tabTypedButton;
     private Button tabScreenButton;
     private View tabTypedIndicator;
@@ -96,6 +102,8 @@ public class MainActivity extends AppCompatActivity {
         RecyclerView recyclerView = findViewById(R.id.recyclerView);
         Button addButton = findViewById(R.id.addButton);
         lockPrivateDnsButton = findViewById(R.id.lockPrivateDnsButton);
+        blockVpnButton = findViewById(R.id.blockVpnButton);
+        blockDpiTunnelButton = findViewById(R.id.blockDpiTunnelButton);
 
         recyclerView.setLayoutManager(new LinearLayoutManager(this));
 
@@ -119,7 +127,11 @@ public class MainActivity extends AppCompatActivity {
 
         addButton.setOnClickListener(v -> showWordDialog(null, null));
         lockPrivateDnsButton.setOnClickListener(v -> togglePrivateDnsLock());
+        blockVpnButton.setOnClickListener(v -> toggleVpnBlock());
+        blockDpiTunnelButton.setOnClickListener(v -> toggleDpiTunnelBlock());
 
+        updateBlockVpnButton();
+        updateBlockDpiTunnelButton();
         setupTabsAndScreenWatch();
 
         /*
@@ -139,6 +151,9 @@ public class MainActivity extends AppCompatActivity {
 
                                 loadWords();
                                 updatePrivateDnsLockButton();
+                                syncGuardFlagsToRemotePrefs();
+                                updateBlockVpnButton();
+                                updateBlockDpiTunnelButton();
 
                             } catch (Exception e) {
 
@@ -243,6 +258,153 @@ public class MainActivity extends AppCompatActivity {
                                 "Private DNS unlocked",
                                 Toast.LENGTH_SHORT
                         ).show();
+                    })
+                    .show();
+        }
+    }
+
+    private void syncGuardFlagsToRemotePrefs() {
+        if (remotePrefs == null) {
+            return;
+        }
+        remotePrefs.edit()
+                .putBoolean(BLOCK_VPN_KEY, ScreenWatchStore.isVpnBlocked(this))
+                .putBoolean(BLOCK_DPI_TUNNEL_KEY, ScreenWatchStore.isDpiTunnelBlocked(this))
+                .apply();
+    }
+
+    private void updateBlockVpnButton() {
+        if (blockVpnButton == null) {
+            return;
+        }
+        boolean blocked = ScreenWatchStore.isVpnBlocked(this);
+        blockVpnButton.setText(
+                blocked ? "VPN: Blocked (Tap to Unblock)" : "Block VPN"
+        );
+    }
+
+    private void toggleVpnBlock() {
+        boolean currentlyBlocked = ScreenWatchStore.isVpnBlocked(this);
+
+        if (!currentlyBlocked) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Block All VPNs?")
+                    .setMessage(
+                            "This will prevent VPN apps from connecting by denying VPN AppOps permissions via root, disconnecting active VPN tunnels, clearing always-on VPN settings, and locking VPN settings via LSPosed when enabled.\n\nKeep the Accessibility Service enabled so newly started VPN connections are blocked automatically."
+                    )
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Block VPNs", (dialog, which) -> {
+                        ScreenWatchStore.setVpnBlocked(this, true);
+                        syncGuardFlagsToRemotePrefs();
+                        updateBlockVpnButton();
+                        blockVpnButton.setEnabled(false);
+                        new Thread(() -> {
+                            boolean ok = VpnBlocker.enforceBlockViaRoot(getPackageName());
+                            runOnUiThread(() -> {
+                                blockVpnButton.setEnabled(true);
+                                updateBlockVpnButton();
+                                Toast.makeText(
+                                        this,
+                                        ok
+                                                ? "VPN blocking activated"
+                                                : "VPN block saved (grant root for full enforcement)",
+                                        Toast.LENGTH_LONG
+                                ).show();
+                            });
+                        }).start();
+                    })
+                    .show();
+        } else {
+            new AlertDialog.Builder(this)
+                    .setTitle("Unblock VPNs?")
+                    .setMessage("Allow VPN apps to connect again and restore default VPN permissions?")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Unblock", (dialog, which) -> {
+                        ScreenWatchStore.setVpnBlocked(this, false);
+                        syncGuardFlagsToRemotePrefs();
+                        updateBlockVpnButton();
+                        blockVpnButton.setEnabled(false);
+                        new Thread(() -> {
+                            boolean ok = VpnBlocker.unblockViaRoot();
+                            runOnUiThread(() -> {
+                                blockVpnButton.setEnabled(true);
+                                updateBlockVpnButton();
+                                Toast.makeText(
+                                        this,
+                                        ok ? "VPNs unblocked" : "VPN block disabled",
+                                        Toast.LENGTH_SHORT
+                                ).show();
+                            });
+                        }).start();
+                    })
+                    .show();
+        }
+    }
+
+    private void updateBlockDpiTunnelButton() {
+        if (blockDpiTunnelButton == null) {
+            return;
+        }
+        boolean blocked = ScreenWatchStore.isDpiTunnelBlocked(this);
+        blockDpiTunnelButton.setText(
+                blocked ? "DPI Tunnels: Blocked (Tap to Unblock)" : "Block DPI Tunnels"
+        );
+    }
+
+    private void toggleDpiTunnelBlock() {
+        boolean currentlyBlocked = ScreenWatchStore.isDpiTunnelBlocked(this);
+
+        if (!currentlyBlocked) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Block DPI Tunnels?")
+                    .setMessage(
+                            "This will block DPI circumvention tunnels (e.g., DPITunnel, ByeDPI, PowerTunnel, Zapret, SpoofDPI, GreenTunnel) by stopping their apps and native daemons, denying their VPN permissions, clearing global HTTP/PAC proxy settings, and removing their NFQUEUE/custom iptables rules via root.\n\nKeep the Accessibility Service enabled for live monitoring."
+                    )
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Block DPI Tunnels", (dialog, which) -> {
+                        ScreenWatchStore.setDpiTunnelBlocked(this, true);
+                        syncGuardFlagsToRemotePrefs();
+                        updateBlockDpiTunnelButton();
+                        blockDpiTunnelButton.setEnabled(false);
+                        new Thread(() -> {
+                            boolean ok = DpiTunnelBlocker.enforceBlockViaRoot(getPackageName());
+                            runOnUiThread(() -> {
+                                blockDpiTunnelButton.setEnabled(true);
+                                updateBlockDpiTunnelButton();
+                                Toast.makeText(
+                                        this,
+                                        ok
+                                                ? "DPI tunnel blocking activated"
+                                                : "DPI block saved (grant root for full enforcement)",
+                                        Toast.LENGTH_LONG
+                                ).show();
+                            });
+                        }).start();
+                    })
+                    .show();
+        } else {
+            new AlertDialog.Builder(this)
+                    .setTitle("Unblock DPI Tunnels?")
+                    .setMessage("Stop blocking DPI tunnel apps and proxy settings?")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Unblock", (dialog, which) -> {
+                        ScreenWatchStore.setDpiTunnelBlocked(this, false);
+                        syncGuardFlagsToRemotePrefs();
+                        updateBlockDpiTunnelButton();
+                        blockDpiTunnelButton.setEnabled(false);
+                        boolean keepVpnBlocked = ScreenWatchStore.isVpnBlocked(this);
+                        new Thread(() -> {
+                            boolean ok = DpiTunnelBlocker.unblockViaRoot(keepVpnBlocked);
+                            runOnUiThread(() -> {
+                                blockDpiTunnelButton.setEnabled(true);
+                                updateBlockDpiTunnelButton();
+                                Toast.makeText(
+                                        this,
+                                        ok ? "DPI tunnels unblocked" : "DPI tunnel block disabled",
+                                        Toast.LENGTH_SHORT
+                                ).show();
+                            });
+                        }).start();
                     })
                     .show();
         }
@@ -651,25 +813,53 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private Map<ScreenWatchAction, CheckBox> buildActionCheckboxes(
+            LinearLayout container,
+            TextView errorText,
+            ScreenWatchRule existingRule
+    ) {
+        container.removeAllViews();
+        Map<ScreenWatchAction, CheckBox> checkboxes = new LinkedHashMap<>();
+        for (ScreenWatchAction action : ScreenWatchAction.values()) {
+            CheckBox checkBox = new CheckBox(this);
+            checkBox.setText(action.getDisplayLabel());
+            boolean checked = existingRule != null
+                    ? existingRule.hasAction(action)
+                    : action == ScreenWatchAction.DEFAULT;
+            checkBox.setChecked(checked);
+            checkBox.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                if (isChecked && errorText != null) {
+                    errorText.setVisibility(View.GONE);
+                }
+            });
+            container.addView(checkBox);
+            checkboxes.put(action, checkBox);
+        }
+        return checkboxes;
+    }
+
+    private List<ScreenWatchAction> collectSelectedActions(Map<ScreenWatchAction, CheckBox> checkboxes) {
+        ArrayList<ScreenWatchAction> selected = new ArrayList<>();
+        for (Map.Entry<ScreenWatchAction, CheckBox> entry : checkboxes.entrySet()) {
+            if (entry.getValue().isChecked()) {
+                selected.add(entry.getKey());
+            }
+        }
+        return selected;
+    }
+
     private void showScreenWordDialog(ScreenWatchRule existingRule) {
         View view = getLayoutInflater().inflate(R.layout.dialog_add_screen_word, null);
         EditText wordInput = view.findViewById(R.id.screenWordInput);
-        Spinner actionSpinner = view.findViewById(R.id.screenActionSpinner);
-
-        ArrayAdapter<String> spinnerAdapter = new ArrayAdapter<>(
-                this,
-                android.R.layout.simple_spinner_item,
-                ScreenWatchAction.getDisplayLabels()
-        );
-        spinnerAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        actionSpinner.setAdapter(spinnerAdapter);
+        LinearLayout actionsContainer = view.findViewById(R.id.screenActionsContainer);
+        TextView actionsError = view.findViewById(R.id.screenActionsError);
 
         if (existingRule != null) {
             wordInput.setText(existingRule.word);
-            actionSpinner.setSelection(existingRule.action.getPosition());
-        } else {
-            actionSpinner.setSelection(ScreenWatchAction.DEFAULT.getPosition());
         }
+
+        Map<ScreenWatchAction, CheckBox> checkboxes =
+                buildActionCheckboxes(actionsContainer, actionsError, existingRule);
 
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(existingRule == null ? "Add Screen Word" : "Edit Screen Word")
@@ -688,8 +878,12 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
 
-                    ScreenWatchAction selectedAction =
-                            ScreenWatchAction.fromPosition(actionSpinner.getSelectedItemPosition());
+                    List<ScreenWatchAction> selectedActions = collectSelectedActions(checkboxes);
+                    if (selectedActions.isEmpty()) {
+                        actionsError.setVisibility(View.VISIBLE);
+                        return;
+                    }
+                    actionsError.setVisibility(View.GONE);
 
                     for (int i = screenRules.size() - 1; i >= 0; i--) {
                         ScreenWatchRule r = screenRules.get(i);
@@ -701,7 +895,7 @@ public class MainActivity extends AppCompatActivity {
                         }
                     }
 
-                    screenRules.add(new ScreenWatchRule(newWord, selectedAction));
+                    screenRules.add(new ScreenWatchRule(newWord, selectedActions));
                     saveScreenWords();
                     dialog.dismiss();
                 })
@@ -713,16 +907,11 @@ public class MainActivity extends AppCompatActivity {
     private void showBulkAddScreenWordsDialog() {
         View view = getLayoutInflater().inflate(R.layout.dialog_bulk_add_screen_words, null);
         EditText wordsInput = view.findViewById(R.id.bulkScreenWordsInput);
-        Spinner actionSpinner = view.findViewById(R.id.bulkScreenActionSpinner);
+        LinearLayout actionsContainer = view.findViewById(R.id.bulkScreenActionsContainer);
+        TextView actionsError = view.findViewById(R.id.bulkScreenActionsError);
 
-        ArrayAdapter<String> spinnerAdapter = new ArrayAdapter<>(
-                this,
-                android.R.layout.simple_spinner_item,
-                ScreenWatchAction.getDisplayLabels()
-        );
-        spinnerAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        actionSpinner.setAdapter(spinnerAdapter);
-        actionSpinner.setSelection(ScreenWatchAction.DEFAULT.getPosition());
+        Map<ScreenWatchAction, CheckBox> checkboxes =
+                buildActionCheckboxes(actionsContainer, actionsError, null);
 
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Add Screen Word List")
@@ -759,12 +948,16 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
 
-                    ScreenWatchAction selectedAction =
-                            ScreenWatchAction.fromPosition(actionSpinner.getSelectedItemPosition());
+                    List<ScreenWatchAction> selectedActions = collectSelectedActions(checkboxes);
+                    if (selectedActions.isEmpty()) {
+                        actionsError.setVisibility(View.VISIBLE);
+                        return;
+                    }
+                    actionsError.setVisibility(View.GONE);
 
                     for (String word : validWords) {
                         screenRules.removeIf(r -> r.word.equalsIgnoreCase(word));
-                        screenRules.add(new ScreenWatchRule(word, selectedAction));
+                        screenRules.add(new ScreenWatchRule(word, selectedActions));
                     }
 
                     ScreenWatchStore.sortRules(screenRules);

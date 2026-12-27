@@ -44,7 +44,7 @@ public class ScreenWatchAdapter extends RecyclerView.Adapter<ScreenWatchAdapter.
     public void onBindViewHolder(@NonNull RuleViewHolder holder, int position) {
         ScreenWatchRule rule = rules.get(position);
         holder.wordText.setText(rule.word);
-        holder.actionText.setText("Action: " + rule.action.getDisplayLabel());
+        holder.actionText.setText(ScreenWatchAction.formatSummary(rule.actions));
 
         holder.editButton.setOnClickListener(v -> listener.onEdit(rule));
         holder.deleteButton.setOnClickListener(v -> listener.onDelete(rule));

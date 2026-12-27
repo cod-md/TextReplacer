@@ -1,39 +1,55 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout
+<ScrollView
     xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="wrap_content"
-    android:orientation="vertical"
-    android:padding="12dp">
+    android:layout_height="wrap_content">
 
-    <EditText
-        android:id="@+id/screenWordInput"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:hint="Word or phrase to detect on screen"
-        android:inputType="text"
-        android:singleLine="true" />
+        android:orientation="vertical"
+        android:padding="12dp">
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="14dp"
-        android:text="Action when detected"
-        android:textSize="14sp"
-        android:textStyle="bold" />
+        <EditText
+            android:id="@+id/screenWordInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="Word or phrase to detect on screen"
+            android:inputType="text"
+            android:singleLine="true" />
 
-    <Spinner
-        android:id="@+id/screenActionSpinner"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="Actions when detected (select one or more)"
+            android:textSize="14sp"
+            android:textStyle="bold" />
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:text="Default is Turn off device (Shut down via root). If root is unavailable, the screen will be locked instead."
-        android:textSize="12sp"
-        android:alpha="0.75" />
+        <LinearLayout
+            android:id="@+id/screenActionsContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="vertical" />
 
-</LinearLayout>
+        <TextView
+            android:id="@+id/screenActionsError"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Select at least one action"
+            android:textColor="#D32F2F"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Default is Turn off device (Shut down via root). When multiple actions are selected, they run in safe order (Go Back → Home → Force-close → Power Menu → Lock → Shut down)."
+            android:textSize="12sp"
+            android:alpha="0.75" />
+
+    </LinearLayout>
+</ScrollView>

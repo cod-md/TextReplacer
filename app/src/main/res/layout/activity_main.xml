@@ -154,6 +154,20 @@
                 android:layout_marginTop="8dp"
                 android:text="Lock Private DNS" />
 
+            <Button
+                android:id="@+id/blockVpnButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Block VPN" />
+
+            <Button
+                android:id="@+id/blockDpiTunnelButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Block DPI Tunnels" />
+
             <View
                 android:layout_width="match_parent"
                 android:layout_height="1dp"

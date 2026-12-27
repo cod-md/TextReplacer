@@ -4,9 +4,14 @@ import android.accessibilityservice.AccessibilityService;
 import android.content.SharedPreferences;
 import android.content.res.Resources;
 import android.graphics.Rect;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
@@ -14,11 +19,14 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.Toast;
 
+import androidx.annotation.NonNull;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -31,6 +39,8 @@ public class ScreenTextMonitorService extends AccessibilityService
     private static final long SCAN_INTERVAL_MS = 250L;
     private static final long CONFIRM_DELAY_MS = 250L;
     private static final long ACTION_COOLDOWN_MS = 3000L;
+    private static final long GUARD_THROTTLE_MS = 2000L;
+    private static final long DPI_CHECK_INTERVAL_MS = 15000L;
     private static final long ROOT_CMD_TIMEOUT_SECONDS = 5L;
     private static final int MAX_NODES_PER_WINDOW = 800;
     private static final Pattern SAFE_PACKAGE_PATTERN = Pattern.compile("^[a-zA-Z0-9._]+$");
@@ -39,16 +49,27 @@ public class ScreenTextMonitorService extends AccessibilityService
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService actionExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService guardExecutor = Executors.newSingleThreadExecutor();
     private final Object rulesLock = new Object();
 
     private SharedPreferences prefs;
+    private ConnectivityManager connectivityManager;
+    private PowerManager powerManager;
+    private ConnectivityManager.NetworkCallback vpnNetworkCallback;
+    private boolean vpnCallbackRegistered = false;
+
     private volatile boolean monitoringEnabled = true;
+    private volatile boolean vpnBlocked = false;
+    private volatile boolean dpiTunnelBlocked = false;
     private List<NormalizedRule> activeRules = new ArrayList<>();
 
     private long lastScanTimeMs = 0L;
     private long lastActionTimeMs = 0L;
+    private long lastVpnEnforceMs = 0L;
+    private long lastDpiEnforceMs = 0L;
     private boolean scanScheduled = false;
     private boolean confirmScheduled = false;
+    private boolean dpiWatchScheduled = false;
     private MatchResult pendingMatch = null;
 
     private final Runnable scheduledScanRunnable = () -> {
@@ -61,15 +82,29 @@ public class ScreenTextMonitorService extends AccessibilityService
         performConfirmationScan();
     };
 
+    private final Runnable dpiWatchdogRunnable = new Runnable() {
+        @Override
+        public void run() {
+            dpiWatchScheduled = false;
+            if (!dpiTunnelBlocked) {
+                return;
+            }
+            if (powerManager == null || powerManager.isInteractive()) {
+                enforceDpiBlockIfNeeded(false);
+            }
+            scheduleDpiWatchdog();
+        }
+    };
+
     private static final class NormalizedRule {
         final String originalWord;
         final String lowerWord;
-        final ScreenWatchAction action;
+        final List<ScreenWatchAction> actions;
 
-        NormalizedRule(String originalWord, ScreenWatchAction action) {
+        NormalizedRule(String originalWord, List<ScreenWatchAction> actions) {
             this.originalWord = originalWord;
             this.lowerWord = originalWord.toLowerCase(Locale.ROOT);
-            this.action = action != null ? action : ScreenWatchAction.DEFAULT;
+            this.actions = ScreenWatchAction.normalizeActions(actions);
         }
     }
 
@@ -105,6 +140,8 @@ public class ScreenTextMonitorService extends AccessibilityService
     protected void onServiceConnected() {
         super.onServiceConnected();
         serviceRunning = true;
+        connectivityManager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        powerManager = (PowerManager) getSystemService(POWER_SERVICE);
         prefs = ScreenWatchStore.getPrefs(this);
         prefs.registerOnSharedPreferenceChangeListener(this);
         reloadConfig();
@@ -114,30 +151,162 @@ public class ScreenTextMonitorService extends AccessibilityService
     @Override
     public void onSharedPreferenceChanged(SharedPreferences sharedPreferences, String key) {
         if (ScreenWatchStore.KEY_RULES_JSON.equals(key)
-                || ScreenWatchStore.KEY_ENABLED.equals(key)) {
+                || ScreenWatchStore.KEY_ENABLED.equals(key)
+                || ScreenWatchStore.KEY_BLOCK_VPN.equals(key)
+                || ScreenWatchStore.KEY_BLOCK_DPI_TUNNEL.equals(key)) {
             reloadConfig();
         }
     }
 
     private void reloadConfig() {
         monitoringEnabled = ScreenWatchStore.isEnabled(this);
+        vpnBlocked = ScreenWatchStore.isVpnBlocked(this);
+        dpiTunnelBlocked = ScreenWatchStore.isDpiTunnelBlocked(this);
+
         ArrayList<ScreenWatchRule> loaded = ScreenWatchStore.loadRules(this);
         ArrayList<NormalizedRule> normalized = new ArrayList<>(loaded.size());
         for (ScreenWatchRule rule : loaded) {
             if (rule.word != null && !rule.word.trim().isEmpty()) {
-                normalized.add(new NormalizedRule(rule.word.trim(), rule.action));
+                normalized.add(new NormalizedRule(rule.word.trim(), rule.actions));
             }
         }
         synchronized (rulesLock) {
             activeRules = normalized;
         }
-        mainHandler.post(this::cancelPendingConfirmation);
-        Log.i(TAG, "Loaded " + normalized.size() + " screen watch rules (enabled=" + monitoringEnabled + ")");
+        mainHandler.post(() -> {
+            cancelPendingConfirmation();
+            updateNetworkGuards();
+        });
+        Log.i(TAG, "Loaded " + normalized.size() + " screen watch rules (enabled=" + monitoringEnabled
+                + ", vpnBlocked=" + vpnBlocked + ", dpiTunnelBlocked=" + dpiTunnelBlocked + ")");
+    }
+
+    private void updateNetworkGuards() {
+        if (vpnBlocked) {
+            registerVpnCallback();
+            enforceVpnBlockIfNeeded(false);
+        } else {
+            unregisterVpnCallback();
+        }
+
+        if (dpiTunnelBlocked) {
+            enforceDpiBlockIfNeeded(false);
+            scheduleDpiWatchdog();
+        } else {
+            cancelDpiWatchdog();
+        }
+    }
+
+    private void registerVpnCallback() {
+        if (vpnCallbackRegistered || connectivityManager == null) {
+            return;
+        }
+        try {
+            if (vpnNetworkCallback == null) {
+                vpnNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(@NonNull Network network) {
+                        if (vpnBlocked) {
+                            Log.i(TAG, "Detected VPN network while Block VPN is enabled; enforcing block");
+                            enforceVpnBlockIfNeeded(true);
+                        }
+                    }
+                };
+            }
+            NetworkRequest request = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            connectivityManager.registerNetworkCallback(request, vpnNetworkCallback);
+            vpnCallbackRegistered = true;
+            Log.i(TAG, "Registered VPN monitor callback");
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to register VPN monitor callback", t);
+        }
+    }
+
+    private void unregisterVpnCallback() {
+        if (!vpnCallbackRegistered || connectivityManager == null || vpnNetworkCallback == null) {
+            return;
+        }
+        try {
+            connectivityManager.unregisterNetworkCallback(vpnNetworkCallback);
+        } catch (Throwable ignored) {
+        } finally {
+            vpnCallbackRegistered = false;
+        }
+    }
+
+    private void enforceVpnBlockIfNeeded(boolean showToast) {
+        long now = System.currentTimeMillis();
+        if (now - lastVpnEnforceMs < GUARD_THROTTLE_MS) {
+            return;
+        }
+        lastVpnEnforceMs = now;
+        final String ownPkg = getPackageName();
+        guardExecutor.execute(() -> {
+            if (!vpnBlocked) {
+                return;
+            }
+            boolean ok = VpnBlocker.enforceBlockViaRoot(ownPkg);
+            if (showToast && ok) {
+                mainHandler.post(() -> Toast.makeText(
+                        ScreenTextMonitorService.this,
+                        "VPN connection blocked",
+                        Toast.LENGTH_SHORT
+                ).show());
+            }
+        });
+    }
+
+    private void scheduleDpiWatchdog() {
+        if (dpiWatchScheduled || !dpiTunnelBlocked) {
+            return;
+        }
+        dpiWatchScheduled = true;
+        mainHandler.postDelayed(dpiWatchdogRunnable, DPI_CHECK_INTERVAL_MS);
+    }
+
+    private void cancelDpiWatchdog() {
+        mainHandler.removeCallbacks(dpiWatchdogRunnable);
+        dpiWatchScheduled = false;
+    }
+
+    private void enforceDpiBlockIfNeeded(boolean showToast) {
+        long now = System.currentTimeMillis();
+        if (now - lastDpiEnforceMs < GUARD_THROTTLE_MS) {
+            return;
+        }
+        lastDpiEnforceMs = now;
+        final String ownPkg = getPackageName();
+        guardExecutor.execute(() -> {
+            if (!dpiTunnelBlocked) {
+                return;
+            }
+            boolean ok = DpiTunnelBlocker.enforceBlockViaRoot(ownPkg);
+            if (showToast && ok) {
+                mainHandler.post(() -> Toast.makeText(
+                        ScreenTextMonitorService.this,
+                        "DPI tunnel blocked",
+                        Toast.LENGTH_SHORT
+                ).show());
+            }
+        });
     }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (event == null || !monitoringEnabled) {
+        if (event == null) {
+            return;
+        }
+        if (dpiTunnelBlocked && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            CharSequence eventPkg = event.getPackageName();
+            if (eventPkg != null && DpiTunnelBlocker.isDpiTunnelPackage(eventPkg.toString())) {
+                Log.i(TAG, "Detected DPI tunnel app [" + eventPkg + "] while blocked; enforcing block");
+                enforceDpiBlockIfNeeded(true);
+            }
+        }
+        if (!monitoringEnabled) {
             return;
         }
         if (getRulesSnapshot().isEmpty()) {
@@ -169,10 +338,13 @@ public class ScreenTextMonitorService extends AccessibilityService
     public void onDestroy() {
         serviceRunning = false;
         cancelScheduledWork();
+        cancelDpiWatchdog();
+        unregisterVpnCallback();
         if (prefs != null) {
             prefs.unregisterOnSharedPreferenceChangeListener(this);
         }
         actionExecutor.shutdownNow();
+        guardExecutor.shutdownNow();
         super.onDestroy();
     }
 
@@ -508,62 +680,94 @@ public class ScreenTextMonitorService extends AccessibilityService
 
         NormalizedRule rule = match.rule;
         String targetPackage = match.targetPackage;
-        Log.i(TAG, "Confirmed screen word [" + rule.originalWord + "] -> action " + rule.action.getId()
-                + " (pkg=" + targetPackage + ", field=" + match.field
+        List<ScreenWatchAction> actions = rule.actions;
+
+        StringBuilder actionIds = new StringBuilder();
+        for (int i = 0; i < actions.size(); i++) {
+            if (i > 0) {
+                actionIds.append(",");
+            }
+            actionIds.append(actions.get(i).getId());
+        }
+
+        Log.i(TAG, "Confirmed screen word [" + rule.originalWord + "] -> actions [" + actionIds
+                + "] (pkg=" + targetPackage + ", field=" + match.field
                 + ", bounds=" + match.bounds.toShortString() + ")");
 
-        switch (rule.action) {
-            case SHUT_DOWN:
-                performShutdownWithFallback();
-                break;
-            case LOCK_SCREEN:
-                performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
-                break;
-            case GO_HOME:
-                performGlobalAction(GLOBAL_ACTION_HOME);
-                break;
-            case GO_BACK:
-                performGlobalAction(GLOBAL_ACTION_BACK);
-                break;
-            case POWER_MENU:
-                performGlobalAction(GLOBAL_ACTION_POWER_DIALOG);
-                break;
-            case FORCE_CLOSE_APP:
-                performForceCloseWithFallback(targetPackage);
-                break;
-        }
+        executeActionsInOrder(actions, targetPackage);
     }
 
-    private void performShutdownWithFallback() {
+    private void executeActionsInOrder(List<ScreenWatchAction> actions, String targetPackage) {
+        final List<ScreenWatchAction> ordered = ScreenWatchAction.normalizeActions(actions);
+        final boolean hasGoHome = ordered.contains(ScreenWatchAction.GO_HOME);
+        final boolean hasLockScreen = ordered.contains(ScreenWatchAction.LOCK_SCREEN);
+
         actionExecutor.execute(() -> {
-            boolean succeeded = runRootCommand("svc power shutdown || reboot -p");
-            if (!succeeded) {
-                mainHandler.post(() -> {
-                    performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
-                    Toast.makeText(
-                            ScreenTextMonitorService.this,
-                            "Root shutdown unavailable; locked screen instead",
-                            Toast.LENGTH_SHORT
-                    ).show();
-                });
+            boolean didGoHome = false;
+            boolean didLockScreen = false;
+
+            for (ScreenWatchAction action : ordered) {
+                switch (action) {
+                    case GO_BACK:
+                        performGlobalActionAndWait(GLOBAL_ACTION_BACK);
+                        break;
+                    case GO_HOME:
+                        performGlobalActionAndWait(GLOBAL_ACTION_HOME);
+                        didGoHome = true;
+                        break;
+                    case FORCE_CLOSE_APP: {
+                        boolean canForceStop = targetPackage != null
+                                && SAFE_PACKAGE_PATTERN.matcher(targetPackage).matches()
+                                && !getPackageName().equals(targetPackage)
+                                && !isIgnoredSystemPackage(targetPackage);
+                        boolean succeeded = canForceStop && runRootCommand("am force-stop " + targetPackage);
+                        if (!succeeded && !didGoHome && !hasGoHome) {
+                            performGlobalActionAndWait(GLOBAL_ACTION_HOME);
+                            didGoHome = true;
+                        }
+                        break;
+                    }
+                    case POWER_MENU:
+                        performGlobalActionAndWait(GLOBAL_ACTION_POWER_DIALOG);
+                        break;
+                    case LOCK_SCREEN:
+                        performGlobalActionAndWait(GLOBAL_ACTION_LOCK_SCREEN);
+                        didLockScreen = true;
+                        break;
+                    case SHUT_DOWN: {
+                        boolean succeeded = runRootCommand("svc power shutdown || reboot -p");
+                        if (!succeeded) {
+                            if (!didLockScreen && !hasLockScreen) {
+                                performGlobalActionAndWait(GLOBAL_ACTION_LOCK_SCREEN);
+                                didLockScreen = true;
+                            }
+                            mainHandler.post(() -> Toast.makeText(
+                                    ScreenTextMonitorService.this,
+                                    "Root shutdown unavailable; locked screen instead",
+                                    Toast.LENGTH_SHORT
+                            ).show());
+                        }
+                        break;
+                    }
+                }
             }
         });
     }
 
-    private void performForceCloseWithFallback(String targetPackage) {
-        if (targetPackage == null
-                || !SAFE_PACKAGE_PATTERN.matcher(targetPackage).matches()
-                || getPackageName().equals(targetPackage)
-                || isIgnoredSystemPackage(targetPackage)) {
-            performGlobalAction(GLOBAL_ACTION_HOME);
-            return;
-        }
-        actionExecutor.execute(() -> {
-            boolean succeeded = runRootCommand("am force-stop " + targetPackage);
-            if (!succeeded) {
-                mainHandler.post(() -> performGlobalAction(GLOBAL_ACTION_HOME));
+    private void performGlobalActionAndWait(int globalAction) {
+        CountDownLatch latch = new CountDownLatch(1);
+        mainHandler.post(() -> {
+            try {
+                performGlobalAction(globalAction);
+            } finally {
+                latch.countDown();
             }
         });
+        try {
+            latch.await(1500L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private boolean runRootCommand(String command) {
