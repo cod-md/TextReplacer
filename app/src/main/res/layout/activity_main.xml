@@ -141,11 +141,27 @@
                 android:textSize="14sp"
                 android:paddingBottom="12dp" />
 
-            <Button
-                android:id="@+id/addButton"
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Add Replacement" />
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/addButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Add Replacement" />
+
+                <Button
+                    android:id="@+id/addWordListButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:text="Add Word List" />
+
+            </LinearLayout>
 
             <Button
                 android:id="@+id/lockPrivateDnsButton"

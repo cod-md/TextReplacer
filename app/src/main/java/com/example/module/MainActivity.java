@@ -101,6 +101,7 @@ public class MainActivity extends AppCompatActivity {
 
         RecyclerView recyclerView = findViewById(R.id.recyclerView);
         Button addButton = findViewById(R.id.addButton);
+        Button addWordListButton = findViewById(R.id.addWordListButton);
         lockPrivateDnsButton = findViewById(R.id.lockPrivateDnsButton);
         blockVpnButton = findViewById(R.id.blockVpnButton);
         blockDpiTunnelButton = findViewById(R.id.blockDpiTunnelButton);
@@ -126,6 +127,7 @@ public class MainActivity extends AppCompatActivity {
         recyclerView.setAdapter(adapter);
 
         addButton.setOnClickListener(v -> showWordDialog(null, null));
+        addWordListButton.setOnClickListener(v -> showBulkAddWordsDialog());
         lockPrivateDnsButton.setOnClickListener(v -> togglePrivateDnsLock());
         blockVpnButton.setOnClickListener(v -> toggleVpnBlock());
         blockDpiTunnelButton.setOnClickListener(v -> toggleDpiTunnelBlock());
@@ -562,6 +564,86 @@ public class MainActivity extends AppCompatActivity {
                         dialog.dismiss();
                     });
                 }
+        );
+
+        dialog.show();
+    }
+
+    private void showBulkAddWordsDialog() {
+        if (remotePrefs == null) {
+            Toast.makeText(
+                    this,
+                    "Waiting for LSPosed service...",
+                    Toast.LENGTH_SHORT
+            ).show();
+            return;
+        }
+
+        View view = getLayoutInflater().inflate(R.layout.dialog_bulk_add_words, null);
+        EditText wordsInput = view.findViewById(R.id.bulkWordsInput);
+        EditText replacementInput = view.findViewById(R.id.bulkReplacementInput);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Add Word List")
+                .setView(view)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Add All", null)
+                .create();
+
+        dialog.setOnShowListener(d ->
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                    String raw = wordsInput.getText() != null
+                            ? wordsInput.getText().toString()
+                            : "";
+                    String[] parts = raw.split("[,\\r\\n]+");
+                    ArrayList<String> validWords = new ArrayList<>();
+                    for (String part : parts) {
+                        String trimmed = part.trim();
+                        if (!trimmed.isEmpty()) {
+                            boolean seen = false;
+                            for (String existing : validWords) {
+                                if (existing.equalsIgnoreCase(trimmed)) {
+                                    seen = true;
+                                    break;
+                                }
+                            }
+                            if (!seen) {
+                                validWords.add(trimmed);
+                            }
+                        }
+                    }
+
+                    if (validWords.isEmpty()) {
+                        wordsInput.setError("Enter at least one word or phrase");
+                        return;
+                    }
+
+                    String replacement = replacementInput.getText() != null
+                            ? replacementInput.getText().toString()
+                            : "";
+                    if (replacement.isEmpty()) {
+                        replacementInput.setError("Enter a replacement");
+                        return;
+                    }
+
+                    for (String word : validWords) {
+                        Iterator<String> it = wordMap.keySet().iterator();
+                        while (it.hasNext()) {
+                            if (it.next().equalsIgnoreCase(word)) {
+                                it.remove();
+                            }
+                        }
+                        wordMap.put(word, replacement);
+                    }
+
+                    saveWords();
+                    Toast.makeText(
+                            this,
+                            "Added " + validWords.size() + " word(s)",
+                            Toast.LENGTH_SHORT
+                    ).show();
+                    dialog.dismiss();
+                })
         );
 
         dialog.show();
