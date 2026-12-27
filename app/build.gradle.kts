@@ -10,8 +10,8 @@ android {
         applicationId = "com.example.module"
         minSdk = 31
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.2.0-beta.5"
+        versionCode = 6
+        versionName = "1.2.0-beta.6"
     }
 
     buildTypes {

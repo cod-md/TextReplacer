@@ -42,6 +42,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String LOCK_PRIVATE_DNS_KEY = "lock_private_dns";
     private static final String BLOCK_VPN_KEY = "block_vpn";
     private static final String BLOCK_DPI_TUNNEL_KEY = "block_dpi_tunnel";
+    private static final String BLOCK_TOR_KEY = "block_tor";
     private static final String REQUIRED_LINE_1 = "Wallahi i am fully aware of what i am doing";
     private static final String REQUIRED_LINE_2 = "And its not something that ruins my life";
 
@@ -54,6 +55,7 @@ public class MainActivity extends AppCompatActivity {
     private Button lockPrivateDnsButton;
     private Button blockVpnButton;
     private Button blockDpiTunnelButton;
+    private Button blockTorButton;
     private Button tabTypedButton;
     private Button tabScreenButton;
     private View tabTypedIndicator;
@@ -105,6 +107,7 @@ public class MainActivity extends AppCompatActivity {
         lockPrivateDnsButton = findViewById(R.id.lockPrivateDnsButton);
         blockVpnButton = findViewById(R.id.blockVpnButton);
         blockDpiTunnelButton = findViewById(R.id.blockDpiTunnelButton);
+        blockTorButton = findViewById(R.id.blockTorButton);
 
         recyclerView.setLayoutManager(new LinearLayoutManager(this));
 
@@ -131,9 +134,11 @@ public class MainActivity extends AppCompatActivity {
         lockPrivateDnsButton.setOnClickListener(v -> togglePrivateDnsLock());
         blockVpnButton.setOnClickListener(v -> toggleVpnBlock());
         blockDpiTunnelButton.setOnClickListener(v -> toggleDpiTunnelBlock());
+        blockTorButton.setOnClickListener(v -> toggleTorBlock());
 
         updateBlockVpnButton();
         updateBlockDpiTunnelButton();
+        updateBlockTorButton();
         setupTabsAndScreenWatch();
 
         /*
@@ -156,6 +161,7 @@ public class MainActivity extends AppCompatActivity {
                                 syncGuardFlagsToRemotePrefs();
                                 updateBlockVpnButton();
                                 updateBlockDpiTunnelButton();
+                                updateBlockTorButton();
 
                             } catch (Exception e) {
 
@@ -272,6 +278,7 @@ public class MainActivity extends AppCompatActivity {
         remotePrefs.edit()
                 .putBoolean(BLOCK_VPN_KEY, ScreenWatchStore.isVpnBlocked(this))
                 .putBoolean(BLOCK_DPI_TUNNEL_KEY, ScreenWatchStore.isDpiTunnelBlocked(this))
+                .putBoolean(BLOCK_TOR_KEY, ScreenWatchStore.isTorBlocked(this))
                 .apply();
     }
 
@@ -403,6 +410,75 @@ public class MainActivity extends AppCompatActivity {
                                 Toast.makeText(
                                         this,
                                         ok ? "DPI tunnels unblocked" : "DPI tunnel block disabled",
+                                        Toast.LENGTH_SHORT
+                                ).show();
+                            });
+                        }).start();
+                    })
+                    .show();
+        }
+    }
+
+    private void updateBlockTorButton() {
+        if (blockTorButton == null) {
+            return;
+        }
+        boolean blocked = ScreenWatchStore.isTorBlocked(this);
+        blockTorButton.setText(
+                blocked ? "Tor / Orbot: Blocked (Tap to Unblock)" : "Block Tor / Orbot"
+        );
+    }
+
+    private void toggleTorBlock() {
+        boolean currentlyBlocked = ScreenWatchStore.isTorBlocked(this);
+
+        if (!currentlyBlocked) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Block Tor / Orbot?")
+                    .setMessage(
+                            "This will stop and disable Tor / Orbot apps (Orbot, Tor Browser, Orfox, Onion Browser), kill Tor daemons (tor, obfs4proxy, lyrebird, snowflake-client), and deny their VPN permissions via root.\n\nKeep the Accessibility Service enabled so newly installed Tor/Orbot apps are blocked on launch."
+                    )
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Block Tor / Orbot", (dialog, which) -> {
+                        ScreenWatchStore.setTorBlocked(this, true);
+                        syncGuardFlagsToRemotePrefs();
+                        updateBlockTorButton();
+                        blockTorButton.setEnabled(false);
+                        new Thread(() -> {
+                            boolean ok = TorBlocker.enforceBlockViaRoot(getPackageName());
+                            runOnUiThread(() -> {
+                                blockTorButton.setEnabled(true);
+                                updateBlockTorButton();
+                                Toast.makeText(
+                                        this,
+                                        ok
+                                                ? "Tor / Orbot blocking activated"
+                                                : "Tor / Orbot block saved (grant root for full enforcement)",
+                                        Toast.LENGTH_LONG
+                                ).show();
+                            });
+                        }).start();
+                    })
+                    .show();
+        } else {
+            new AlertDialog.Builder(this)
+                    .setTitle("Unblock Tor / Orbot?")
+                    .setMessage("Re-enable Tor / Orbot apps and restore their default VPN permissions?")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Unblock", (dialog, which) -> {
+                        ScreenWatchStore.setTorBlocked(this, false);
+                        syncGuardFlagsToRemotePrefs();
+                        updateBlockTorButton();
+                        blockTorButton.setEnabled(false);
+                        boolean keepVpnBlocked = ScreenWatchStore.isVpnBlocked(this);
+                        new Thread(() -> {
+                            boolean ok = TorBlocker.unblockViaRoot(keepVpnBlocked);
+                            runOnUiThread(() -> {
+                                blockTorButton.setEnabled(true);
+                                updateBlockTorButton();
+                                Toast.makeText(
+                                        this,
+                                        ok ? "Tor / Orbot unblocked" : "Tor / Orbot block disabled",
                                         Toast.LENGTH_SHORT
                                 ).show();
                             });

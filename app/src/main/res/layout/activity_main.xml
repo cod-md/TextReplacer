@@ -184,6 +184,13 @@
                 android:layout_marginTop="8dp"
                 android:text="Block DPI Tunnels" />
 
+            <Button
+                android:id="@+id/blockTorButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Block Tor / Orbot" />
+
             <View
                 android:layout_width="match_parent"
                 android:layout_height="1dp"

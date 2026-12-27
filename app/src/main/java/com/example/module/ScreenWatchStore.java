@@ -20,6 +20,7 @@ public final class ScreenWatchStore {
     public static final String KEY_ENABLED = "screen_monitor_enabled";
     public static final String KEY_BLOCK_VPN = "block_vpn";
     public static final String KEY_BLOCK_DPI_TUNNEL = "block_dpi_tunnel";
+    public static final String KEY_BLOCK_TOR = "block_tor";
 
     private static final String JSON_WORD = "word";
     private static final String JSON_ACTION = "action";
@@ -54,6 +55,14 @@ public final class ScreenWatchStore {
 
     public static void setDpiTunnelBlocked(Context context, boolean blocked) {
         getPrefs(context).edit().putBoolean(KEY_BLOCK_DPI_TUNNEL, blocked).apply();
+    }
+
+    public static boolean isTorBlocked(Context context) {
+        return getPrefs(context).getBoolean(KEY_BLOCK_TOR, false);
+    }
+
+    public static void setTorBlocked(Context context, boolean blocked) {
+        getPrefs(context).edit().putBoolean(KEY_BLOCK_TOR, blocked).apply();
     }
 
     public static ArrayList<ScreenWatchRule> loadRules(Context context) {

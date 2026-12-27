@@ -66,12 +66,14 @@ public class ScreenTextMonitorService extends AccessibilityService
     private volatile boolean monitoringEnabled = true;
     private volatile boolean vpnBlocked = false;
     private volatile boolean dpiTunnelBlocked = false;
+    private volatile boolean torBlocked = false;
     private List<NormalizedRule> activeRules = new ArrayList<>();
 
     private long lastScanTimeMs = 0L;
     private long lastActionTimeMs = 0L;
     private long lastVpnEnforceMs = 0L;
     private long lastDpiEnforceMs = 0L;
+    private long lastTorEnforceMs = 0L;
     private boolean scanScheduled = false;
     private boolean confirmScheduled = false;
     private boolean dpiWatchScheduled = false;
@@ -158,7 +160,8 @@ public class ScreenTextMonitorService extends AccessibilityService
         if (ScreenWatchStore.KEY_RULES_JSON.equals(key)
                 || ScreenWatchStore.KEY_ENABLED.equals(key)
                 || ScreenWatchStore.KEY_BLOCK_VPN.equals(key)
-                || ScreenWatchStore.KEY_BLOCK_DPI_TUNNEL.equals(key)) {
+                || ScreenWatchStore.KEY_BLOCK_DPI_TUNNEL.equals(key)
+                || ScreenWatchStore.KEY_BLOCK_TOR.equals(key)) {
             reloadConfig();
         }
     }
@@ -167,6 +170,7 @@ public class ScreenTextMonitorService extends AccessibilityService
         monitoringEnabled = ScreenWatchStore.isEnabled(this);
         vpnBlocked = ScreenWatchStore.isVpnBlocked(this);
         dpiTunnelBlocked = ScreenWatchStore.isDpiTunnelBlocked(this);
+        torBlocked = ScreenWatchStore.isTorBlocked(this);
 
         ArrayList<ScreenWatchRule> loaded = ScreenWatchStore.loadRules(this);
         ArrayList<NormalizedRule> normalized = new ArrayList<>(loaded.size());
@@ -183,7 +187,8 @@ public class ScreenTextMonitorService extends AccessibilityService
             updateNetworkGuards();
         });
         Log.i(TAG, "Loaded " + normalized.size() + " screen watch rules (enabled=" + monitoringEnabled
-                + ", vpnBlocked=" + vpnBlocked + ", dpiTunnelBlocked=" + dpiTunnelBlocked + ")");
+                + ", vpnBlocked=" + vpnBlocked + ", dpiTunnelBlocked=" + dpiTunnelBlocked
+                + ", torBlocked=" + torBlocked + ")");
     }
 
     private void updateNetworkGuards() {
@@ -199,6 +204,10 @@ public class ScreenTextMonitorService extends AccessibilityService
             scheduleDpiWatchdog();
         } else {
             cancelDpiWatchdog();
+        }
+
+        if (torBlocked) {
+            enforceTorBlockIfNeeded(false);
         }
     }
 
@@ -299,16 +308,47 @@ public class ScreenTextMonitorService extends AccessibilityService
         });
     }
 
+    private void enforceTorBlockIfNeeded(boolean showToast) {
+        long now = System.currentTimeMillis();
+        if (now - lastTorEnforceMs < GUARD_THROTTLE_MS) {
+            return;
+        }
+        lastTorEnforceMs = now;
+        final String ownPkg = getPackageName();
+        guardExecutor.execute(() -> {
+            if (!torBlocked) {
+                return;
+            }
+            boolean ok = TorBlocker.enforceBlockViaRoot(ownPkg);
+            if (showToast) {
+                mainHandler.post(() -> Toast.makeText(
+                        ScreenTextMonitorService.this,
+                        ok ? "Tor / Orbot blocked" : "Tor / Orbot closed",
+                        Toast.LENGTH_SHORT
+                ).show());
+            }
+        });
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) {
             return;
         }
-        if (dpiTunnelBlocked && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             CharSequence eventPkg = event.getPackageName();
-            if (eventPkg != null && DpiTunnelBlocker.isDpiTunnelPackage(eventPkg.toString())) {
-                Log.i(TAG, "Detected DPI tunnel app [" + eventPkg + "] while blocked; enforcing block");
-                enforceDpiBlockIfNeeded(true);
+            if (eventPkg != null) {
+                String pkg = eventPkg.toString();
+                if (dpiTunnelBlocked && DpiTunnelBlocker.isDpiTunnelPackage(pkg)) {
+                    Log.i(TAG, "Detected DPI tunnel app [" + pkg + "] while blocked; enforcing block");
+                    enforceDpiBlockIfNeeded(true);
+                }
+                if (torBlocked && TorBlocker.isTorPackage(pkg)) {
+                    Log.i(TAG, "Detected Tor/Orbot app [" + pkg + "] while blocked; enforcing block");
+                    performGlobalAction(GLOBAL_ACTION_HOME);
+                    enforceTorBlockIfNeeded(true);
+                    return;
+                }
             }
         }
         if (!monitoringEnabled) {
